@@ -1,445 +1,399 @@
-
-import hashlib
+"""The demo page: streamlit run app.py"""
+import csv
+import difflib
+import html
+import io
 import logging
 import time
 
 import streamlit as st
-from litellm import cost_per_token, token_counter
 
+import cache_layer
 import config
 import ledger
 import llm_layer
 import pipeline
-
+from sample_data import SAMPLE_CONTEXT, SAMPLE_QUESTIONS
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+st.set_page_config(page_title="Token Saver", layout="wide")
 
-st.set_page_config(
-    page_title="Token Saver",
-    layout="wide",
-)
+for key, value in (("team", "demo"), ("context", ""), ("question", ""), ("result", None)):
+    if key not in st.session_state:
+        st.session_state[key] = value
+
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+def load_sample():
+    st.session_state["context"] = SAMPLE_CONTEXT
+    st.session_state["question"] = SAMPLE_QUESTIONS[0]
+    st.session_state["result"] = None
+
+
+def clear_inputs():
+    st.session_state["context"] = ""
+    st.session_state["question"] = ""
+    st.session_state["result"] = None
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def money(value) -> str:
+    return "Unavailable" if value is None else f"${value:.6f}"
+
+
+def box_html(text: str) -> str:
+    """A scrolling box that keeps line breaks."""
+    return ("<div style='max-height:320px;overflow:auto;white-space:pre-wrap;line-height:1.6;"
+            "padding:12px;border:1px solid rgba(128,128,128,.4);border-radius:8px'>"
+            f"{html.escape(text)}</div>")
+
+
+def diff_html(before: str, after: str, limit: int = 6000):
+    """Show which words compression removed. Returns None when the text is too long to compare."""
+    old, new = before.split(), after.split()
+    if len(old) > limit:
+        return None
+    parts = []
+    matcher = difflib.SequenceMatcher(a=old, b=new, autojunk=False)
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            parts.append(html.escape(" ".join(old[i1:i2])))
+            continue
+        if i2 > i1:
+            parts.append("<span style='color:#d1242f;text-decoration:line-through;opacity:.6'>"
+                         f"{html.escape(' '.join(old[i1:i2]))}</span>")
+        if j2 > j1:
+            parts.append("<span style='background:rgba(46,160,67,.28);border-radius:3px'>"
+                         f"{html.escape(' '.join(new[j1:j2]))}</span>")
+    return ("<div style='max-height:320px;overflow:auto;line-height:1.8;padding:12px;"
+            "border:1px solid rgba(128,128,128,.4);border-radius:8px'>" + " ".join(parts) + "</div>")
+
+
+# --------------------------------------------------------------------------
+# Sidebar: switch each step on or off for the next question
+# --------------------------------------------------------------------------
+
+with st.sidebar:
+    st.header("Controls")
+    st.caption("Each setting applies to the next question you ask.")
+
+    options = {}
+    options["redact"] = st.checkbox("Privacy: mask personal details", value=config.USE_REDACTION)
+    options["names"] = st.checkbox("Also mask people's names", value=config.USE_NAME_MODEL,
+                                   help="Needs the presidio-analyzer package.")
+    options["cache"] = st.checkbox("Cache: reuse saved answers", value=config.USE_CACHE)
+    options["cache_similarity"] = st.slider(
+        "How alike two questions must be", 0.50, 1.00,
+        float(clamp(config.CACHE_SIMILARITY, 0.50, 1.00)), 0.01,
+        help="Higher means fewer, safer cache hits.")
+    options["compress"] = st.checkbox("Compression: shorten long context", value=config.USE_COMPRESSION)
+    options["compress_rate"] = st.slider(
+        "Share of the context to keep", 0.20, 0.90,
+        float(clamp(config.COMPRESS_RATE, 0.20, 0.90)), 0.05,
+        help="Lower saves more tokens and risks losing detail.")
+    options["compress_min_words"] = st.slider(
+        "Only compress context longer than (words)", 50, 1000,
+        int(clamp(config.COMPRESS_MIN_WORDS, 50, 1000)), 50)
+    modes = ["off", "simple", "routellm"]
+    options["router"] = st.selectbox(
+        "Router", modes, index=modes.index(config.ROUTER_MODE) if config.ROUTER_MODE in modes else 0,
+        help="off: always the strong model. simple: built-in rules. routellm: needs RouteLLM and an OpenAI key.")
+
+    st.divider()
+    st.caption(f"Strong model: {config.STRONG_MODEL}")
+    st.caption(f"Cheaper model: {config.WEAK_MODEL}")
+    if config.MOCK_LLM:
+        st.warning("Mock mode is on. No model is called, and answers are placeholders.")
+
+    st.divider()
+    if st.button("Clear saved answers"):
+        cache_layer.clear()
+        st.success("The cache is empty.")
+    if st.button("Reset usage totals"):
+        ledger.reset()
+        st.success("Usage totals are back to zero.")
+
+
+# --------------------------------------------------------------------------
+# Showing one result
+# --------------------------------------------------------------------------
+
+def render(shown: dict) -> None:
+    saver, base, verdict = shown["saver"], shown["base"], shown["verdict"]
+
+    st.divider()
+    if saver["source"] == "cache":
+        st.success("Answered from the cache. No model was called, so this question cost nothing.")
+    else:
+        st.info(f"Answered by {saver['model']}.")
+
+    # ---- headline numbers ----
+    baseline_tokens = base["input_tokens"] if base else saver["baseline_tokens"]
+    label = "measured" if base else "estimated"
+    sent = saver["input_tokens"]
+    saved = baseline_tokens - sent
+    share = (saved / baseline_tokens * 100) if baseline_tokens else 0.0
+
+    one, two, three, four = st.columns(4)
+    one.metric(f"Input tokens without Token Saver ({label})", f"{baseline_tokens:,}")
+    two.metric("Input tokens actually sent", f"{sent:,}", delta=f"{-saved:+,}", delta_color="inverse")
+    three.metric("Input tokens saved", f"{share:.0f}%")
+    four.metric("Time taken", f"{saver['seconds']:.2f} s")
+
+    output_tokens = saver["output_tokens"] or llm_layer.estimate_tokens(saver["answer"])
+    if base:
+        base_cost = base["cost_usd"] if base["cost_available"] else None
+    else:
+        base_cost = llm_layer.price(config.STRONG_MODEL, saver["baseline_tokens"], output_tokens)
+    saver_cost = saver["cost_usd"] if saver["cost_available"] else None
+
+    five, six, seven, eight = st.columns(4)
+    five.metric(f"Cost without Token Saver ({label})", money(base_cost))
+    six.metric("Cost with Token Saver", money(saver_cost))
+    if base_cost and saver_cost is not None:
+        seven.metric("Cost saved", money(base_cost - saver_cost),
+                     delta=f"{(base_cost - saver_cost) / base_cost * 100:.0f}%")
+    else:
+        seven.metric("Cost saved", "Unavailable")
+    eight.metric("Output tokens", f"{saver['output_tokens']:,}")
+    if base_cost is None or saver_cost is None:
+        st.caption("A cost shows as unavailable in mock mode, or when the model is missing from "
+                   "LiteLLM's price list. The token figures are still correct.")
+
+    # ---- step by step ----
+    st.subheader("How this answer was produced")
+    st.table([
+        {"Step": step["step"], "Result": step["result"], "What happened": step["detail"],
+         "Seconds": f"{step['seconds']:.3f}"}
+        for step in saver["steps"]
+    ])
+
+    # ---- the context, before and after ----
+    if saver["original_context"] and saver["source"] == "model":
+        st.subheader("What happened to the context")
+        original, masked, final = (saver["original_context"], saver["masked_context"],
+                                   saver["compressed_context"])
+        first, second, third = st.columns(3)
+        first.metric("Original", f"{len(original.split()):,} words",
+                     delta=f"{llm_layer.estimate_tokens(original):,} tokens", delta_color="off")
+        second.metric("After privacy masking", f"{len(masked.split()):,} words",
+                      delta=f"{sum(saver['masked'].values())} details hidden", delta_color="off")
+        third.metric("Sent to the model", f"{len(final.split()):,} words",
+                     delta=f"{llm_layer.estimate_tokens(final):,} tokens", delta_color="off")
+
+        removed, view_original, view_masked, view_sent = st.tabs(
+            ["What compression removed", "Original", "After privacy masking", "Sent to the model"])
+        with removed:
+            if saver["compressed"]:
+                picture = diff_html(masked, final)
+                if picture:
+                    st.caption("Struck-through words were removed. Highlighted pieces are words "
+                               "the compressor rewrote.")
+                    st.markdown(picture, unsafe_allow_html=True)
+                else:
+                    st.info("This document is too long to compare word by word. "
+                            "See the other tabs for the before and after text.")
+            else:
+                st.info("The context was sent without compression: "
+                        + next((s["detail"] for s in saver["steps"] if s["step"].startswith("4.")), ""))
+        with view_original:
+            st.markdown(box_html(original), unsafe_allow_html=True)
+        with view_masked:
+            if saver["masked"]:
+                st.markdown(box_html(masked), unsafe_allow_html=True)
+            else:
+                st.info("Nothing was masked in the context.")
+        with view_sent:
+            st.markdown(box_html(final), unsafe_allow_html=True)
+    elif saver["source"] == "cache":
+        st.caption("Nothing was sent to a model for this question, so there is no context to show.")
+
+    # ---- the exact text sent ----
+    if saver["sent_text"]:
+        st.subheader("Exactly what the model received")
+        with st.expander("System prompt, sent with every question"):
+            st.markdown(box_html(config.SYSTEM_PROMPT), unsafe_allow_html=True)
+        st.markdown(box_html(saver["sent_text"]), unsafe_allow_html=True)
+
+    # ---- the answer ----
+    st.subheader("Answer")
+    st.write(saver["answer"])
+    if saver["masked"] and saver["raw_answer"] != saver["answer"]:
+        with st.expander("The answer as the model wrote it, before the real values were put back"):
+            st.write(saver["raw_answer"])
+
+    # ---- the cache check ----
+    cache = saver["cache"]
+    if cache["used"]:
+        st.subheader("Cache check")
+        if cache["entries"]:
+            st.write(f"Closest saved question: \"{cache['matched_question']}\"")
+            st.progress(float(clamp(cache["similarity"], 0.0, 1.0)))
+            st.caption(f"Similarity {cache['similarity']:.2f}. A match needs {cache['threshold']:.2f}. "
+                       f"{cache['entries']} saved question(s) for this document.")
+        else:
+            st.caption("No questions were saved for this document yet. This answer has now been saved.")
+
+    # ---- the real baseline, when it was run ----
+    if base:
+        st.subheader("Baseline comparison")
+        left, right = st.columns(2)
+        with left:
+            st.markdown("**Without Token Saver** (strong model, full context, no cache)")
+            st.caption(f"{base['input_tokens']:,} tokens sent, {base['seconds']:.2f} s")
+            st.write(base["answer"])
+        with right:
+            st.markdown("**With Token Saver**")
+            st.caption(f"{saver['input_tokens']:,} tokens sent, {saver['seconds']:.2f} s")
+            st.write(saver["answer"])
+        if verdict:
+            if verdict["verdict"] == "same":
+                st.success("Quality check: the two answers state the same facts.")
+            elif verdict["verdict"] == "different":
+                st.error("Quality check: the two answers differ. Review them before trusting the saving.")
+            else:
+                st.info("Quality check: the judge gave no clear verdict.")
+            st.caption(f"Judge ({config.WEAK_MODEL}) said: {verdict['explanation']}")
+
+
+# --------------------------------------------------------------------------
+# Page
+# --------------------------------------------------------------------------
 
 st.title("Token Saver")
+st.caption("Hides personal details, reuses answers, picks the right model and shortens context "
+           "before a question reaches the AI model. Every step is shown below.")
 
-st.caption(
-    "Reduce LLM costs through semantic caching, "
-    "model routing and context compression."
-)
+ask_tab, how_tab, usage_tab = st.tabs(["Ask", "How it works", "Usage"])
 
+with ask_tab:
+    fields, actions = st.columns([4, 1])
+    with actions:
+        st.button("Load the sample document", on_click=load_sample)
+        st.button("Clear", on_click=clear_inputs)
+        st.caption("The sample is a made-up policy with invented contact details.")
+    with fields:
+        st.text_input("Team", key="team")
+        st.text_area("Context (optional): paste a long document", key="context", height=180)
+        st.text_input("Question or instruction", key="question")
 
-# --------------------------------------------------
-# Inputs
-# --------------------------------------------------
+    choice_one, choice_two = st.columns(2)
+    run_baseline = choice_one.checkbox("Also run the real baseline (one extra call to the strong model)")
+    check_quality = choice_two.checkbox("Check the answer against the baseline (two extra calls)")
 
-team = st.text_input(
-    "Team",
-    value="demo",
-)
+    if st.button("Ask", type="primary"):
+        question = st.session_state["question"].strip()
+        if not question:
+            st.warning("Type a question or an instruction, for example: Summarise this document.")
+        else:
+            try:
+                with st.spinner("Working through the steps..."):
+                    saver = pipeline.answer(question, st.session_state["context"],
+                                            st.session_state["team"], options=options)
+                    base = verdict = None
+                    if run_baseline or check_quality:
+                        base = pipeline.baseline(question, st.session_state["context"], options=options)
+                    if check_quality:
+                        verdict = pipeline.judge(question, base["answer"], saver["answer"], options=options)
+                st.session_state["result"] = {"saver": saver, "base": base, "verdict": verdict}
+            except Exception as error:
+                logger.exception("Token Saver request failed.")
+                st.session_state["result"] = None
+                st.error(f"The request failed ({type(error).__name__}). If the provider is busy or a "
+                         "limit was reached, wait a moment and press Ask again. "
+                         "The terminal shows the full error.")
 
-context = st.text_area(
-    "Context (optional): paste a long document",
-    height=150,
-)
+    if st.session_state["result"]:
+        render(st.session_state["result"])
 
-question = st.text_input("Question")
+with how_tab:
+    st.subheader("The seven steps")
+    st.table([
+        {"Step": "1. Privacy", "What it does": "Finds emails, phone, card and ID numbers (and names, if switched on) and swaps each for a placeholder such as [EMAIL_1].", "Why": "The outside AI provider never receives the real details."},
+        {"Step": "2. Cache", "What it does": "Compares the question with saved questions about the same document, by meaning.", "Why": "A close enough match reuses the saved answer, so no model is called."},
+        {"Step": "3. Router", "What it does": "Chooses the strong or the cheaper model for this question.", "Why": "Easy questions do not need the expensive model."},
+        {"Step": "4. Compression", "What it does": "Removes words the model can do without from long context.", "Why": "Fewer input tokens are paid for."},
+        {"Step": "5. Model call", "What it does": "Sends the masked, shortened text and counts tokens and cost.", "Why": "This is the only step that costs money."},
+        {"Step": "6. Restore", "What it does": "Swaps the placeholders in the answer back to the real values.", "Why": "The user sees a normal answer."},
+        {"Step": "7. Save and record", "What it does": "Saves the answer for next time and writes a usage record.", "Why": "Savings and spend can be reported per team."},
+    ])
 
-run_baseline = st.checkbox(
-    "Also run the real baseline (doubles the cost of this question)"
-)
+    st.subheader("Who sees the real personal details")
+    st.table([
+        {"Place": "This app and its steps", "Sees real details": "Yes", "Reason": "It runs on your machine and has to read the text to mask it."},
+        {"Place": "The outside AI provider", "Sees real details": "No", "Reason": "It receives placeholders only, when privacy is on."},
+        {"Place": "The usage record (ledger.db)", "Sees real details": "No", "Reason": "It stores the masked question and counts."},
+        {"Place": "The cache (cache.db)", "Sees real details": "Yes", "Reason": "Saved answers hold the restored values. Protect this file."},
+    ])
 
-
-# --------------------------------------------------
-# Token counting
-# --------------------------------------------------
-
-def count(
-    text: str,
-    with_system_prompt: bool = False,
-) -> int:
-    """
-    Estimate token usage using the strong model tokenizer.
-    """
-
-    messages = [
-        {
-            "role": "user",
-            "content": text,
-        }
-    ]
-
-    if with_system_prompt:
-        messages.insert(
-            0,
-            {
-                "role": "system",
-                "content": config.SYSTEM_PROMPT,
-            },
-        )
-
-    return token_counter(
-        model=config.STRONG_MODEL,
-        messages=messages,
+    st.subheader("Three safety rules built in")
+    st.markdown(
+        "- A question that itself contains a personal detail is never answered from the cache, "
+        "because two questions that differ only by a name look alike.\n"
+        "- Saved answers are kept separately for each team and each document.\n"
+        "- The real baseline and the quality check also mask personal details when privacy is on."
     )
 
+    st.subheader("Current settings from .env")
+    st.table([{"Setting": name, "Value": str(value)} for name, value in pipeline.default_options().items()])
 
-# --------------------------------------------------
-# Cost calculation
-# --------------------------------------------------
-
-def price(
-    input_tokens: int,
-    output_tokens: int,
-):
-    """
-    Estimate the cost of tokens using the strong model.
-
-    Returns None when LiteLLM cannot determine pricing.
-    """
-
+with usage_tab:
     try:
-        input_cost, output_cost = cost_per_token(
-            model=config.STRONG_MODEL,
-            prompt_tokens=input_tokens,
-            completion_tokens=output_tokens,
-        )
+        totals = ledger.summary()
+        tokens = ledger.saving_totals()
+        requests = totals["requests"]
+        hit_share = (totals["cache_hits"] / requests * 100) if requests else 0.0
+        avoided_share = (tokens["tokens_avoided"] / tokens["baseline_tokens"] * 100
+                         if tokens["baseline_tokens"] else 0.0)
 
-        if input_cost is None or output_cost is None:
-            return None
+        one, two, three, four = st.columns(4)
+        one.metric("Requests", f"{requests:,}")
+        two.metric("Answered from cache", f"{totals['cache_hits']:,}", delta=f"{hit_share:.0f}% of requests",
+                   delta_color="off")
+        three.metric("Input tokens avoided", f"{tokens['tokens_avoided']:,}",
+                     delta=f"{avoided_share:.0f}% of the baseline", delta_color="off")
+        four.metric("Cost recorded", f"${totals['cost_usd']:.6f}")
+        st.caption(f"{totals['tokens_removed_by_compression']:,} tokens were removed by compression. "
+                   f"{cache_layer.size():,} answers are saved in the cache.")
 
-        return float(input_cost + output_cost)
+        st.subheader("By team")
+        teams = [{"Team": name, "Requests": count, "Cache hits": hits, "Cost (USD)": round(cost or 0, 6)}
+                 for name, count, hits, cost in ledger.by_team()]
+        if teams:
+            st.table(teams)
+        else:
+            st.info("No requests recorded yet.")
 
+        st.subheader("Personal details masked")
+        masked_rows = [{"Type": kind, "Items": items} for kind, items in ledger.redaction_totals()]
+        if masked_rows:
+            st.table(masked_rows)
+        else:
+            st.caption("Nothing has been masked yet.")
+
+        st.subheader("Recent requests")
+        rows = [{"Time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), "Team": team,
+                 "Question": question, "Source": source, "Model": model,
+                 "Input tokens": tokens_in, "Output tokens": tokens_out, "Cost (USD)": round(cost or 0, 6)}
+                for ts, team, question, source, model, tokens_in, tokens_out, cost in ledger.recent(25)]
+        if rows:
+            st.table(rows)
+            buffer = io.StringIO()
+            writer = csv.DictWriter(buffer, fieldnames=list(rows[0].keys()))
+            writer.writeheader()
+            writer.writerows(rows)
+            st.download_button("Download these rows as CSV", data=buffer.getvalue(),
+                               file_name="token_saver_usage.csv", mime="text/csv")
+        else:
+            st.caption("Ask a question to see it here.")
     except Exception:
-        logger.warning(
-            "Unable to estimate baseline cost for model %s.",
-            config.STRONG_MODEL,
-            exc_info=True,
-        )
-
-        return None
-
-
-def format_cost(value):
-    """Format USD cost without hiding unavailable pricing."""
-
-    if value is None:
-        return "Unavailable"
-
-    return f"${value:.6f}"
-
-
-# --------------------------------------------------
-# Main request execution
-# --------------------------------------------------
-
-if st.button("Ask", type="primary"):
-
-    if not question.strip():
-        st.warning("Please enter a question.")
-
-    else:
-
-        try:
-            team_name = team.strip() or "demo"
-
-            # Isolate cache entries by team and document.
-            # Different teams should not accidentally share
-            # answers from the same document scope.
-            document_hash = hashlib.sha256(
-                context.encode("utf-8")
-            ).hexdigest()[:24]
-
-            scope = f"{team_name}_{document_hash}"
-
-            # Build the exact uncompressed baseline prompt.
-            prompt = (
-                f"Context:\n{context}\n\nQuestion: {question}"
-                if context
-                else question
-            )
-
-            # --------------------------------------------------
-            # WITH TOKEN SAVER
-            # --------------------------------------------------
-
-            start = time.perf_counter()
-
-            saver = pipeline.answer(
-                question,
-                context=context,
-                team=team_name,
-                scope=scope,
-            )
-
-            saver_seconds = time.perf_counter() - start
-
-            # --------------------------------------------------
-            # WITHOUT TOKEN SAVER
-            # --------------------------------------------------
-
-            if run_baseline:
-
-                # Actual baseline: strong model, full context,
-                # without cache, routing or compression.
-                start = time.perf_counter()
-
-                base = llm_layer.ask(
-                    config.STRONG_MODEL,
-                    prompt,
-                )
-
-                base_seconds = time.perf_counter() - start
-
-                base_tokens = base["input_tokens"]
-                base_output_tokens = base["output_tokens"]
-                base_cost = base["cost_usd"]
-
-                base_cost_available = base.get(
-                    "cost_available",
-                    True,
-                )
-
-                baseline_label = (
-                    "mock"
-                    if config.MOCK_LLM
-                    else "measured"
-                )
-
-            else:
-
-                # Estimated baseline: no additional model call.
-                # Count the full original prompt including system prompt.
-                base_tokens = count(
-                    prompt,
-                    with_system_prompt=True,
-                )
-
-                # Estimate output tokens using the answer generated
-                # by Token Saver, including when it came from cache.
-                base_output_tokens = count(
-                    saver["answer"]
-                )
-
-                base_cost = price(
-                    base_tokens,
-                    base_output_tokens,
-                )
-
-                base_cost_available = base_cost is not None
-
-                base_seconds = None
-                baseline_label = "estimated"
-
-            # --------------------------------------------------
-            # DISPLAY COMPARISON
-            # --------------------------------------------------
-
-            st.divider()
-
-            st.subheader("Cost and performance comparison")
-
-            left, right = st.columns(2)
-
-            saver_input_tokens = saver["input_tokens"]
-            saver_output_tokens = saver["output_tokens"]
-            saver_cost = saver["cost_usd"]
-
-            with left:
-
-                st.subheader(
-                    f"Without Token Saver ({baseline_label})"
-                )
-
-                st.metric(
-                    "Input tokens",
-                    f"{base_tokens:,}",
-                )
-
-                st.metric(
-                    "Output tokens",
-                    f"{base_output_tokens:,}",
-                )
-
-                st.metric(
-                    "Cost (USD)",
-                    format_cost(
-                        base_cost if base_cost_available else None
-                    ),
-                )
-
-                st.metric(
-                    "Seconds",
-                    (
-                        f"{base_seconds:.2f}"
-                        if base_seconds is not None
-                        else "Not run"
-                    ),
-                )
-
-            with right:
-
-                st.subheader("With Token Saver")
-
-                st.metric(
-                    "Input tokens",
-                    f"{saver_input_tokens:,}",
-                    delta=f"{saver_input_tokens - base_tokens:+,}",
-                    delta_color="inverse",
-                )
-
-                st.metric(
-                    "Output tokens",
-                    f"{saver_output_tokens:,}",
-                )
-
-                st.metric(
-                    "Cost (USD)",
-                    format_cost(saver_cost),
-                )
-
-                st.metric(
-                    "Seconds",
-                    f"{saver_seconds:.2f}",
-                )
-
-            # --------------------------------------------------
-            # SAVINGS
-            # --------------------------------------------------
-
-            st.divider()
-
-            st.subheader("Savings")
-
-            if (
-                base_cost_available
-                and base_cost is not None
-                and base_cost > 0
-            ):
-
-                cost_saved = base_cost - saver_cost
-
-                savings_percentage = (
-                    cost_saved / base_cost
-                ) * 100
-
-                col1, col2 = st.columns(2)
-
-                with col1:
-                    st.metric(
-                        "Cost saved (USD)",
-                        f"${cost_saved:.6f}",
-                    )
-
-                with col2:
-                    st.metric(
-                        "Cost reduction",
-                        f"{savings_percentage:.2f}%",
-                    )
-
-            else:
-
-                st.info(
-                    "Cost savings cannot be calculated because "
-                    "baseline pricing is unavailable or zero."
-                )
-
-            # --------------------------------------------------
-            # EXPLAIN WHAT HAPPENED
-            # --------------------------------------------------
-
-            st.divider()
-
-            if saver["source"] == "cache":
-
-                st.success(
-                    "Cache hit: answered using a previously "
-                    "saved response. No LLM inference was performed."
-                )
-
-            else:
-
-                note = (
-                    f"Model used: {saver['model']}"
-                )
-
-                if saver["tokens_removed"] > 0:
-                    note += (
-                        f"\n\nContext shortened by "
-                        f"{saver['tokens_removed']:,} tokens."
-                    )
-
-                st.info(note)
-
-            # --------------------------------------------------
-            # ANSWER
-            # --------------------------------------------------
-
-            st.subheader("Answer")
-
-            st.write(saver["answer"])
-
-            if config.MOCK_LLM:
-                st.warning(
-                    "Mock mode is enabled. These responses do not "
-                    "represent real provider usage or billing."
-                )
-
-        except Exception as exc:
-
-            logger.exception(
-                "Token Saver request failed."
-            )
-
-            st.error(
-                f"Request failed: {type(exc).__name__}. "
-                "Check the terminal logs for the complete error."
-            )
-
-
-# --------------------------------------------------
-# TOTALS
-# --------------------------------------------------
-
-st.divider()
-
-st.subheader("Totals so far")
-
-try:
-
-    totals = ledger.summary()
-
-    totals["cost_usd"] = round(
-        totals["cost_usd"],
-        6,
-    )
-
-    st.table([totals])
-
-    st.subheader("Spend by team")
-
-    team_data = [
-        {
-            "team": name,
-            "requests": requests,
-            "cache hits": hits,
-            "cost (USD)": round(cost, 6),
-        }
-        for name, requests, hits, cost in ledger.by_team()
-    ]
-
-    if team_data:
-        st.table(team_data)
-    else:
-        st.info("No team usage recorded yet.")
-
-except Exception:
-
-    logger.exception(
-        "Unable to load usage statistics."
-    )
-
-    st.error(
-        "Unable to load usage statistics. "
-        "Check the terminal logs for details."
-    )
+        logger.exception("Unable to load usage statistics.")
+        st.error("Usage statistics could not be loaded. The terminal shows the full error.")
