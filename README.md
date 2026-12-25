@@ -109,6 +109,20 @@ The sidebar switches each step on or off for the next question.
     7. Save and record   saved to cache     the usage record stores the masked question, never the personal details
     tokens without help: 549   tokens sent: 406
 ```
+## Measuring it
+
+`evaluate.py` answers a fixed set of questions twice, once the plain way (strong model, full
+context) and once through Token Saver, then compares tokens, cost and the answers.
+
+```bash
+python evaluate.py --limit 3       # a short first run
+python evaluate.py                 # all twelve built-in questions
+python evaluate.py --questions my_questions.json --context my_document.txt
+```
+
+It prints a headline such as "25% fewer input tokens, and 11 of 12 answers kept the expected
+fact", lists any question where the fact was lost, and saves every answer to `eval_results.csv`.
+The cache is off during evaluation, so the figure reflects compression, routing and masking.
 
 ## Settings
 
