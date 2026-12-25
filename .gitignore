@@ -1,7 +1,7 @@
-
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # Python
 __pycache__/
@@ -12,7 +12,10 @@ __pycache__/
 .venv/
 venv/
 
-# Generated cache
+# Generated data: usage records and saved answers can contain private text
+ledger.db
+cache.db
+*.db
 cache_data/
 .cache/
 
