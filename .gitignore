@@ -14,6 +14,7 @@ venv/
 
 # Generated data: usage records and saved answers can contain private text
 ledger.db
+eval_results.csv
 cache.db
 *.db
 cache_data/
