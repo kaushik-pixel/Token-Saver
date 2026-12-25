@@ -1,0 +1,17 @@
+litellm
+gptcache
+llmlingua
+python-dotenv
+streamlit
+numpy
+onnxruntime
+
+# optional: the HTTP service
+fastapi
+uvicorn
+
+# optional: finding people's names (also run: python -m spacy download en_core_web_lg)
+# presidio-analyzer
+
+# optional: the RouteLLM router (large install, needs an OpenAI key)
+# routellm[serve,eval]
