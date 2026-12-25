@@ -1,18 +1,16 @@
+"""Try the pipeline from the terminal: python main.py"""
 import ledger
 import pipeline
+from sample_data import SAMPLE_CONTEXT, SAMPLE_QUESTIONS
 
-with open("policy.txt", encoding="utf-8") as f:
-    policy = f.read()   # any long text file
+for question in SAMPLE_QUESTIONS:
+    out = pipeline.answer(question, context=SAMPLE_CONTEXT, team="hr-bot")
+    print(f"[{out['source']}] {question}")
+    for step in out["steps"]:
+        print(f"    {step['step']:<20} {step['result']:<18} {step['detail']}")
+    print(f"    tokens without help: {out['baseline_tokens']:,}   tokens sent: {out['input_tokens']:,}")
+    print(f"    answer: {out['answer'][:200]}\n")
 
-questions = [
-    "How many days of annual leave do employees get?",
-    "How many annual leave days do employees get?",   # same meaning
-    "How do I claim travel expenses?",
-]
-
-for q in questions:
-    out = pipeline.answer(q, context=policy, team="hr-bot", scope="policy-v1")
-    print(f"[{out['source']}] {q}\n    {out['answer']}\n")
-
-print(ledger.summary())
-print(ledger.by_team())
+print("totals:", ledger.summary())
+print("tokens:", ledger.saving_totals())
+print("masked:", ledger.redaction_totals())
