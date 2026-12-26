@@ -15,9 +15,9 @@ logger = logging.getLogger(__name__)
 RETRY_WAITS = [3, 7, 15]   # seconds to wait before the 2nd, 3rd and 4th attempt
 
 
-def _messages(user_message: str, concise: bool = False) -> list:
-    system = config.SYSTEM_PROMPT
-    if concise:
+def _messages(user_message: str, concise: bool = False, system_prompt=None) -> list:
+    system = config.SYSTEM_PROMPT if system_prompt is None else system_prompt
+    if concise and system_prompt is None:
         system += " " + config.CONCISE_INSTRUCTION
     return [
         {"role": "system", "content": system},
@@ -74,15 +74,16 @@ def _call(model: str, messages: list, extra: dict):
 
 
 def ask(model: str, user_message: str, max_output_tokens=None, concise=None,
-        reasoning_effort=None) -> dict:
+        reasoning_effort=None, system_prompt=None) -> dict:
     """Send one message. Return the answer with its token counts, cost and time.
 
-    The three optional settings fall back to .env when left as None.
+    The first three optional settings fall back to .env when left as None.
+    system_prompt replaces the usual instructions, for short internal checks.
     """
     max_output_tokens = config.MAX_OUTPUT_TOKENS if max_output_tokens is None else int(max_output_tokens)
     concise = config.CONCISE_ANSWERS if concise is None else bool(concise)
     reasoning_effort = config.REASONING_EFFORT if reasoning_effort is None else reasoning_effort
-    messages = _messages(user_message, concise)
+    messages = _messages(user_message, concise, system_prompt)
 
     extra = {}
     if max_output_tokens > 0:
