@@ -19,6 +19,8 @@ def default_options() -> dict:
         "names": config.USE_NAME_MODEL,
         "cache": config.USE_CACHE,
         "cache_similarity": config.CACHE_SIMILARITY,
+        "cache_confirm": config.CACHE_CONFIRM,
+        "cache_confirm_from": config.CACHE_CONFIRM_FROM,
         "select": config.USE_SELECTION,
         "select_top_k": config.SELECT_TOP_K,
         "compress": config.USE_COMPRESSION,
@@ -46,6 +48,21 @@ def _note(steps: list, name: str, result: str, detail: str, started: float) -> N
                   "seconds": round(time.perf_counter() - started, 3)})
 
 
+CHECK_INSTRUCTION = "You compare two questions. Reply with one word only: YES or NO."
+
+
+def same_question(first: str, second: str) -> dict:
+    """Ask the cheaper model whether two questions ask for the same information."""
+    prompt = ("Do these two questions ask for exactly the same information, so that one answer "
+              "is correct for both? Reply YES or NO.\n\n"
+              f"Question 1: {first}\nQuestion 2: {second}")
+    result = llm_layer.ask(config.WEAK_MODEL, prompt, max_output_tokens=0, concise=False,
+                           system_prompt=CHECK_INSTRUCTION)
+    return {"same": result["answer"].strip().upper().startswith("YES"),
+            "input_tokens": result["input_tokens"], "output_tokens": result["output_tokens"],
+            "cost_usd": result["cost_usd"], "cost_available": result.get("cost_available", True)}
+
+
 def answer(question: str, context: str = "", team: str = "default",
            scope=None, options=None) -> dict:
     opts = _settings(options)
@@ -56,6 +73,8 @@ def answer(question: str, context: str = "", team: str = "default",
 
     steps = []
     began = time.perf_counter()
+    # Tokens and cost of the cache double-check, when one is made. They count as spending.
+    check = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "cost_available": True}
 
     # What this request would cost in tokens with no help at all. Counted locally.
     baseline_tokens = llm_layer.estimate_tokens(_prompt(context, question), with_system_prompt=True)
@@ -68,7 +87,8 @@ def answer(question: str, context: str = "", team: str = "default",
         "compressed": False, "masked": {}, "sent_text": "",
         "original_context": context, "masked_context": context, "compressed_context": context,
         "cache": {"used": False, "hit": False, "similarity": 0.0, "matched_question": "",
-                  "threshold": opts["cache_similarity"], "entries": 0},
+                  "threshold": opts["cache_similarity"], "entries": 0,
+                  "checked": False, "confirmed": False, "check_tokens": 0},
         "route": {"mode": opts["router"], "reason": ""},
         "truncated": False, "provider_cached_tokens": 0,
         "selected_context": context,
@@ -113,29 +133,73 @@ def answer(question: str, context: str = "", team: str = "default",
               "the question itself contains a personal detail, so a saved answer is never reused for it",
               started)
     else:
-        found = cache_layer.find(question, cache_scope, opts["cache_similarity"])
+        threshold = opts["cache_similarity"]
+        # With the double-check on, saved questions that score a little lower are looked at too.
+        floor = min(opts["cache_confirm_from"], threshold) if opts["cache_confirm"] else threshold
+        found = cache_layer.find(question, cache_scope, floor)
         saved_answer = found.pop("answer")
+        found["threshold"] = threshold
+        direct = found["hit"] and found["similarity"] >= threshold
+        near = found["hit"] and not direct
+        found["hit"] = direct
         out["cache"].update(found)
         out["cache"]["used"] = True
-        if found["hit"]:
-            detail = (f"a saved question scored {found['similarity']:.2f}, at or above the "
-                      f"{found['threshold']:.2f} needed. No model was called")
+        score = found["similarity"]
+
+        confirmed, said = False, ""
+        if near:
+            # Close, but not close enough to trust: ask the cheaper model whether they match.
+            other = found["matched_question"]
+            if opts["redact"]:
+                other = redact_layer.mask(other, {}, names=opts["names"])
+            try:
+                verdict = same_question(safe_question, other)
+                check.update({key: verdict[key] for key in check})
+                confirmed = verdict["same"]
+                said = "yes" if confirmed else "no"
+            except Exception as error:
+                said = f"nothing, because the check failed ({type(error).__name__})"
+            out["cache"].update(checked=True, confirmed=confirmed, check_tokens=check["input_tokens"])
+
+        if direct or confirmed:
+            if direct:
+                outcome = "hit"
+                detail = (f"a saved question scored {score:.2f}, at or above the "
+                          f"{threshold:.2f} needed. No model was called")
+            else:
+                outcome = "hit after check"
+                detail = (f"a saved question scored {score:.2f}, below the {threshold:.2f} needed for "
+                          "an automatic match, so the cheaper model was asked whether the two "
+                          f"questions are the same. It said yes. The check used {check['input_tokens']:,} tokens")
+                # Save this wording too, so the same question matches directly next time.
+                cache_layer.store(question, saved_answer, cache_scope)
             if table:
                 detail += ". The saved answer held placeholders, and the real values were put back"
-            _note(steps, "2. Cache", "hit", detail, started)
-            ledger.record(team, safe_question, source="cache")
-            ledger.record_saving(team, baseline_tokens, 0)
+            _note(steps, "2. Cache", outcome, detail, started)
+            ledger.record(team, safe_question, source="cache",
+                          model=config.WEAK_MODEL if confirmed else "",
+                          input_tokens=check["input_tokens"], output_tokens=check["output_tokens"],
+                          cost_usd=check["cost_usd"])
+            ledger.record_saving(team, baseline_tokens, check["input_tokens"])
             # The cache holds the answer as the model wrote it, placeholders included.
             shown = redact_layer.restore(saved_answer, table) if table else saved_answer
+            out["cache"]["hit"] = True
             out.update(answer=shown, raw_answer=saved_answer, source="cache",
+                       input_tokens=check["input_tokens"], output_tokens=check["output_tokens"],
+                       cost_usd=check["cost_usd"], cost_available=check["cost_available"],
                        seconds=round(time.perf_counter() - began, 3))
             return out
-        if found["entries"]:
-            detail = (f"the closest saved question scored {found['similarity']:.2f}, "
-                      f"below the {found['threshold']:.2f} needed")
+        if near:
+            _note(steps, "2. Cache", "miss after check",
+                  f"a saved question scored {score:.2f}, so the cheaper model was asked whether the "
+                  f"two questions are the same. It said {said}, so the question is answered "
+                  f"normally. The check used {check['input_tokens']:,} tokens", started)
+        elif found["entries"]:
+            _note(steps, "2. Cache", "miss",
+                  f"the closest saved question scored {score:.2f}, below the {floor:.2f} needed",
+                  started)
         else:
-            detail = "nothing is saved for this document yet"
-        _note(steps, "2. Cache", "miss", detail, started)
+            _note(steps, "2. Cache", "miss", "nothing is saved for this document yet", started)
 
     # 3. Router: choose a model, judging the masked question
     started = time.perf_counter()
@@ -184,6 +248,9 @@ def answer(question: str, context: str = "", team: str = "default",
                cost_usd=result["cost_usd"], cost_available=result.get("cost_available", True),
                truncated=result.get("truncated", False),
                provider_cached_tokens=result.get("cached_tokens", 0))
+    out["input_tokens"] += check["input_tokens"]
+    out["output_tokens"] += check["output_tokens"]
+    out["cost_usd"] += check["cost_usd"]
     detail = f"{result['input_tokens']:,} tokens sent, {result['output_tokens']:,} tokens returned"
     if opts["concise"]:
         detail += "; the model was asked to be brief"
@@ -212,13 +279,13 @@ def answer(question: str, context: str = "", team: str = "default",
         team, safe_question, source="model", model=route["model"],
         context_tokens_before=short["tokens_before"],
         context_tokens_after=short["tokens_after"],
-        input_tokens=result["input_tokens"],
-        output_tokens=result["output_tokens"],
-        cost_usd=result["cost_usd"],
+        input_tokens=out["input_tokens"],
+        output_tokens=out["output_tokens"],
+        cost_usd=out["cost_usd"],
     )
     if out["masked"]:
         ledger.record_redactions(team, out["masked"])
-    ledger.record_saving(team, baseline_tokens, result["input_tokens"])
+    ledger.record_saving(team, baseline_tokens, out["input_tokens"])
     if use_cache and not out["truncated"]:
         outcome = "saved to cache"
         detail = ("the answer is saved with its placeholders, so the cache holds no masked value"
