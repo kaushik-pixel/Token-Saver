@@ -38,6 +38,15 @@ COMPRESS_MIN_WORDS = int(_text("COMPRESS_MIN_WORDS", "200"))
 
 REQUEST_TIMEOUT = int(_text("REQUEST_TIMEOUT", "90"))
 
+# Output. Providers charge more for each token the model writes than for each token you send.
+MAX_OUTPUT_TOKENS = int(_text("MAX_OUTPUT_TOKENS", "0"))   # 0 = no limit
+CONCISE_ANSWERS = _flag("CONCISE_ANSWERS")                 # ask the model to be brief
+REASONING_EFFORT = _text("REASONING_EFFORT", "")           # none, low, medium or high; empty = provider default
+CONCISE_INSTRUCTION = (
+    "Be brief. Answer in as few sentences as the question allows, "
+    "with no preamble and no repetition."
+)
+
 SYSTEM_PROMPT = (
     "You are a helpful and knowledgeable AI assistant. "
     "Answer the user's question accurately and directly. "
