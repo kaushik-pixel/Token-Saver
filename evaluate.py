@@ -38,7 +38,10 @@ QUESTIONS = [
 def has_fact(answer: str, expected: list) -> bool:
     """True when the answer contains any accepted form of the expected fact."""
     for form in expected:
-        if re.search(r"(?<!\w)" + re.escape(form) + r"(?!\w)", answer, flags=re.IGNORECASE):
+        # The fact must stand alone: "30" must not match inside "30,000", "130", "0.30" or "30.5".
+        # "30.0" still counts, because it is the same number.
+        pattern = r"(?<!\w)(?<!\d[.,])" + re.escape(form) + r"(?!\w)(?!,\d)(?!\.\d*[1-9])"
+        if re.search(pattern, answer, flags=re.IGNORECASE):
             return True
     return False
 
@@ -96,7 +99,14 @@ def summarise(rows: list) -> None:
     saved = (base_tokens - saver_tokens) / base_tokens * 100 if base_tokens else 0.0
     print(f"Input tokens, plain way:     {base_tokens:,}")
     print(f"Input tokens, Token Saver:   {saver_tokens:,}")
-    print(f"Input tokens saved:          {saved:.0f}%")
+    share = round(saved)
+    print(f"Input tokens saved:          {share}%")
+    if share > 0:
+        change = f"{share}% fewer input tokens"
+    elif share < 0:
+        change = f"{-share}% more input tokens, not fewer"
+    else:
+        change = "about the same number of input tokens"
 
     if all(row["baseline_cost"] is not None and row["saver_cost"] is not None for row in good):
         base_cost = sum(row["baseline_cost"] for row in good)
@@ -128,11 +138,11 @@ def summarise(rows: list) -> None:
         print("Try a higher COMPRESS_RATE, then run this again.")
 
     if config.MOCK_LLM:
-        print(f"\nHeadline: {saved:.0f}% fewer input tokens.")
+        print(f"\nHeadline: {change}.")
         print("Mock mode is on. The token figures are real sizes, but the answers are "
               "placeholders, so ignore the quality figures until MOCK_LLM=false.")
     else:
-        print("\nHeadline: " + f"{saved:.0f}% fewer input tokens"
+        print("\nHeadline: " + change
               + (f", and {kept} of {len(checked)} answers kept the expected fact." if checked else "."))
 
 
