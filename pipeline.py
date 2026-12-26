@@ -22,6 +22,8 @@ def default_options() -> dict:
         "compress_rate": config.COMPRESS_RATE,
         "compress_min_words": config.COMPRESS_MIN_WORDS,
         "router": config.ROUTER_MODE,
+        "max_output_tokens": config.MAX_OUTPUT_TOKENS,
+        "concise": config.CONCISE_ANSWERS,
     }
 
 
@@ -65,6 +67,7 @@ def answer(question: str, context: str = "", team: str = "default",
         "cache": {"used": False, "hit": False, "similarity": 0.0, "matched_question": "",
                   "threshold": opts["cache_similarity"], "entries": 0},
         "route": {"mode": opts["router"], "reason": ""},
+        "truncated": False, "provider_cached_tokens": 0,
         "steps": steps, "options": opts,
     }
 
@@ -93,6 +96,8 @@ def answer(question: str, context: str = "", team: str = "default",
     started = time.perf_counter()
     document = hashlib.sha256(context.encode("utf-8")).hexdigest()[:16] if context else "general"
     cache_scope = scope or f"{team}:{document}"
+    # Answers saved with placeholders are kept apart from answers saved without them.
+    cache_scope += f"|privacy={int(bool(opts['redact']))}{int(bool(opts['names']))}"
     if config.MOCK_LLM:
         cache_scope = "mock:" + cache_scope   # mock answers never mix with real ones
     use_cache = opts["cache"] and not personal_question
@@ -108,12 +113,16 @@ def answer(question: str, context: str = "", team: str = "default",
         out["cache"].update(found)
         out["cache"]["used"] = True
         if found["hit"]:
-            _note(steps, "2. Cache", "hit",
-                  f"a saved question scored {found['similarity']:.2f}, at or above the "
-                  f"{found['threshold']:.2f} needed. No model was called", started)
+            detail = (f"a saved question scored {found['similarity']:.2f}, at or above the "
+                      f"{found['threshold']:.2f} needed. No model was called")
+            if table:
+                detail += ". The saved answer held placeholders, and the real values were put back"
+            _note(steps, "2. Cache", "hit", detail, started)
             ledger.record(team, safe_question, source="cache")
             ledger.record_saving(team, baseline_tokens, 0)
-            out.update(answer=saved_answer, raw_answer=saved_answer, source="cache",
+            # The cache holds the answer as the model wrote it, placeholders included.
+            shown = redact_layer.restore(saved_answer, table) if table else saved_answer
+            out.update(answer=shown, raw_answer=saved_answer, source="cache",
                        seconds=round(time.perf_counter() - began, 3))
             return out
         if found["entries"]:
@@ -150,13 +159,23 @@ def answer(question: str, context: str = "", team: str = "default",
     # 5. The paid call: only masked, shortened text leaves this machine
     started = time.perf_counter()
     user_message = _prompt(short["text"], safe_question)
-    result = llm_layer.ask(route["model"], user_message)
+    result = llm_layer.ask(route["model"], user_message,
+                           max_output_tokens=opts["max_output_tokens"], concise=opts["concise"])
     out.update(sent_text=user_message, model=route["model"], raw_answer=result["answer"],
                input_tokens=result["input_tokens"], output_tokens=result["output_tokens"],
-               cost_usd=result["cost_usd"], cost_available=result.get("cost_available", True))
-    _note(steps, "5. Model call", "answered",
-          f"{result['input_tokens']:,} tokens sent, {result['output_tokens']:,} tokens returned",
-          started)
+               cost_usd=result["cost_usd"], cost_available=result.get("cost_available", True),
+               truncated=result.get("truncated", False),
+               provider_cached_tokens=result.get("cached_tokens", 0))
+    detail = f"{result['input_tokens']:,} tokens sent, {result['output_tokens']:,} tokens returned"
+    if opts["concise"]:
+        detail += "; the model was asked to be brief"
+    if opts["max_output_tokens"]:
+        detail += f"; answer limited to {opts['max_output_tokens']:,} tokens"
+    if out["truncated"]:
+        detail += "; THE ANSWER WAS CUT OFF AT THE LIMIT"
+    if out["provider_cached_tokens"]:
+        detail += f"; the provider reused {out['provider_cached_tokens']:,} tokens from its own cache"
+    _note(steps, "5. Model call", "cut off" if out["truncated"] else "answered", detail, started)
 
     # 6. Restore: put the real values back into the answer
     started = time.perf_counter()
@@ -168,8 +187,9 @@ def answer(question: str, context: str = "", team: str = "default",
 
     # 7. Save the answer for next time and record what happened
     started = time.perf_counter()
-    if use_cache:
-        cache_layer.store(question, out["answer"], cache_scope)
+    if use_cache and not out["truncated"]:
+        # Saved as the model wrote it. With privacy on, that means placeholders, not real values.
+        cache_layer.store(question, result["answer"], cache_scope)
     ledger.record(
         team, safe_question, source="model", model=route["model"],
         context_tokens_before=short["tokens_before"],
@@ -181,9 +201,16 @@ def answer(question: str, context: str = "", team: str = "default",
     if out["masked"]:
         ledger.record_redactions(team, out["masked"])
     ledger.record_saving(team, baseline_tokens, result["input_tokens"])
-    _note(steps, "7. Save and record",
-          "saved to cache" if use_cache else "recorded",
-          "the usage record stores the masked question, never the personal details", started)
+    if use_cache and not out["truncated"]:
+        outcome = "saved to cache"
+        detail = ("the answer is saved with its placeholders, so the cache holds no masked value"
+                  if table else "the answer is saved for next time")
+    else:
+        outcome = "recorded"
+        detail = ("a cut-off answer is never saved" if out["truncated"]
+                  else "this answer is not saved for reuse")
+    _note(steps, "7. Save and record", outcome,
+          detail + ". The usage record stores the masked question", started)
 
     out["seconds"] = round(time.perf_counter() - began, 3)
     return out
@@ -201,7 +228,9 @@ def baseline(question: str, context: str = "", options=None) -> dict:
         question = redact_layer.mask(question, table, names=opts["names"])
         context = redact_layer.mask(context, table, names=opts["names"])
     started = time.perf_counter()
-    result = llm_layer.ask(config.STRONG_MODEL, _prompt(context, question))
+    # The plain way: no answer limit, no request for brevity, the provider's default reasoning.
+    result = llm_layer.ask(config.STRONG_MODEL, _prompt(context, question),
+                           max_output_tokens=0, concise=False, reasoning_effort="")
     return {
         "answer": redact_layer.restore(result["answer"], table) if table else result["answer"],
         "input_tokens": result["input_tokens"],
@@ -226,7 +255,7 @@ def judge(question: str, first: str, second: str, options=None) -> dict:
         "then one short sentence giving the reason.\n\n"
         f"Question: {question}\n\nAnswer A:\n{first}\n\nAnswer B:\n{second}"
     )
-    result = llm_layer.ask(config.WEAK_MODEL, prompt)
+    result = llm_layer.ask(config.WEAK_MODEL, prompt, max_output_tokens=0, concise=False)
     text = redact_layer.restore(result["answer"], table) if table else result["answer"]
     opening = text.strip().upper()
     if opening.startswith("SAME"):
