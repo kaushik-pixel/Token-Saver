@@ -4,6 +4,7 @@ import difflib
 import html
 import io
 import logging
+import os
 import time
 
 import streamlit as st
@@ -56,6 +57,41 @@ def box_html(text: str) -> str:
             f"{html.escape(text)}</div>")
 
 
+def load_results(path: str = "eval_results.csv"):
+    """Read the file evaluate.py saves. Returns None when there is no file yet."""
+    if not os.path.exists(path):
+        return None
+    with open(path, newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows or "baseline_tokens" not in rows[0]:
+        raise ValueError("not an evaluation results file")
+
+    def number(row, name):
+        try:
+            return int(float(row.get(name) or 0))
+        except ValueError:
+            return 0
+
+    good = [row for row in rows if not row.get("error")]
+    plain = sum(number(row, "baseline_tokens") for row in good)
+    saver = sum(number(row, "saver_tokens") for row in good)
+    checked = [row for row in good if row.get("saver_has_fact") in ("True", "False")]
+    judged = [row for row in good if row.get("judge") in ("same", "different", "unclear")]
+    return {
+        "good": good, "failed": len(rows) - len(good), "number": number,
+        "plain_tokens": plain, "saver_tokens": saver,
+        "saved_share": (plain - saver) / plain * 100 if plain else 0.0,
+        "checked": len(checked),
+        "kept": sum(1 for row in checked if row["saver_has_fact"] == "True"),
+        "judged": len(judged),
+        "same": sum(1 for row in judged if row["judge"] == "same"),
+        "lost": [row.get("question", "") for row in checked
+                 if row.get("baseline_has_fact") == "True" and row["saver_has_fact"] == "False"],
+        "measured": time.strftime("%d %B %Y, %H:%M", time.localtime(os.path.getmtime(path))),
+        "mock": any((row.get("saver_answer") or "").startswith("This is a mock answer") for row in good),
+    }
+
+
 def diff_html(before: str, after: str, limit: int = 6000):
     """Show which words compression removed. Returns None when the text is too long to compare."""
     old, new = before.split(), after.split()
@@ -86,45 +122,56 @@ with st.sidebar:
     st.caption("Each setting applies to the next question you ask.")
 
     options = {}
-    options["redact"] = st.checkbox("Privacy: mask personal details", value=config.USE_REDACTION)
-    options["names"] = st.checkbox("Also mask people's names", value=config.USE_NAME_MODEL,
-                                   help="Needs the presidio-analyzer package.")
-    options["cache"] = st.checkbox("Cache: reuse saved answers", value=config.USE_CACHE)
-    options["cache_similarity"] = st.slider(
-        "How alike two questions must be", 0.50, 1.00,
-        float(clamp(config.CACHE_SIMILARITY, 0.50, 1.00)), 0.01,
-        help="Higher means fewer, safer cache hits.")
-    options["cache_confirm"] = st.checkbox(
-        "Double-check near matches", value=config.CACHE_CONFIRM,
-        help="When a saved question is close but not close enough, ask the cheaper model "
-             "whether the two questions are the same.")
-    options["cache_confirm_from"] = st.slider(
-        "Check matches scoring at least", 0.40, 0.95,
-        float(clamp(config.CACHE_CONFIRM_FROM, 0.40, 0.95)), 0.01)
-    options["select"] = st.checkbox(
-        "Relevance: send only the matching parts", value=config.USE_SELECTION,
-        help="Splits a long document into parts and sends only those closest in meaning to the question.")
-    options["select_top_k"] = st.slider(
-        "Parts of the document to keep", 1, 10, int(clamp(config.SELECT_TOP_K, 1, 10)), 1)
-    options["compress"] = st.checkbox("Compression: shorten long context", value=config.USE_COMPRESSION)
-    options["compress_rate"] = st.slider(
-        "Share of the context to keep", 0.20, 0.90,
-        float(clamp(config.COMPRESS_RATE, 0.20, 0.90)), 0.05,
-        help="Lower saves more tokens and risks losing detail.")
-    options["compress_min_words"] = st.slider(
-        "Only compress context longer than (words)", 50, 1000,
-        int(clamp(config.COMPRESS_MIN_WORDS, 50, 1000)), 50)
-    modes = ["off", "simple", "routellm"]
-    options["router"] = st.selectbox(
-        "Router", modes, index=modes.index(config.ROUTER_MODE) if config.ROUTER_MODE in modes else 0,
-        help="off: always the strong model. simple: built-in rules. routellm: needs RouteLLM and an OpenAI key.")
-    options["concise"] = st.checkbox(
-        "Ask for short answers", value=config.CONCISE_ANSWERS,
-        help="Adds one sentence to the instructions asking the model to be brief.")
-    options["max_output_tokens"] = st.slider(
-        "Limit the answer length (tokens, 0 = no limit)", 0, 4000,
-        int(clamp(config.MAX_OUTPUT_TOKENS, 0, 4000)), 50,
-        help="Answers cost more per token than questions. Too low a limit cuts answers off.")
+    with st.expander("Privacy", expanded=True):
+        options["redact"] = st.checkbox("Privacy: mask personal details", value=config.USE_REDACTION)
+        options["names"] = st.checkbox("Also mask people's names", value=config.USE_NAME_MODEL,
+                                       help="Needs the presidio-analyzer package.")
+
+    with st.expander("Cache", expanded=False):
+        options["cache"] = st.checkbox("Cache: reuse saved answers", value=config.USE_CACHE)
+        options["cache_similarity"] = st.slider(
+            "How alike two questions must be", 0.50, 1.00,
+            float(clamp(config.CACHE_SIMILARITY, 0.50, 1.00)), 0.01,
+            help="Higher means fewer, safer cache hits.")
+        options["cache_confirm"] = st.checkbox(
+            "Double-check near matches", value=config.CACHE_CONFIRM,
+            help="When a saved question is close but not close enough, ask the cheaper model "
+                 "whether the two questions are the same.")
+        options["cache_confirm_from"] = st.slider(
+            "Check matches scoring at least", 0.40, 0.95,
+            float(clamp(config.CACHE_CONFIRM_FROM, 0.40, 0.95)), 0.01)
+
+    with st.expander("Context", expanded=True):
+        options["select"] = st.checkbox(
+            "Relevance: send only the matching parts", value=config.USE_SELECTION,
+            help="Splits a long document into parts and sends only those closest in meaning "
+                 "to the question.")
+        options["select_top_k"] = st.slider(
+            "Parts of the document to keep", 1, 10, int(clamp(config.SELECT_TOP_K, 1, 10)), 1)
+        options["compress"] = st.checkbox("Compression: shorten long context",
+                                          value=config.USE_COMPRESSION)
+        options["compress_rate"] = st.slider(
+            "Share of the context to keep", 0.20, 0.90,
+            float(clamp(config.COMPRESS_RATE, 0.20, 0.90)), 0.05,
+            help="Lower saves more tokens and risks losing detail.")
+        options["compress_min_words"] = st.slider(
+            "Only compress context longer than (words)", 50, 1000,
+            int(clamp(config.COMPRESS_MIN_WORDS, 50, 1000)), 50)
+
+    with st.expander("Model and answer", expanded=False):
+        modes = ["off", "simple", "routellm"]
+        options["router"] = st.selectbox(
+            "Router", modes,
+            index=modes.index(config.ROUTER_MODE) if config.ROUTER_MODE in modes else 0,
+            help="off: always the strong model. simple: built-in rules. "
+                 "routellm: needs RouteLLM and an OpenAI key.")
+        options["concise"] = st.checkbox(
+            "Ask for short answers", value=config.CONCISE_ANSWERS,
+            help="Adds one sentence to the instructions asking the model to be brief.")
+        options["max_output_tokens"] = st.slider(
+            "Limit the answer length (tokens, 0 = no limit)", 0, 4000,
+            int(clamp(config.MAX_OUTPUT_TOKENS, 0, 4000)), 50,
+            help="Answers cost more per token than questions. Too low a limit cuts answers off.")
 
     st.divider()
     st.caption(f"Strong model: {config.STRONG_MODEL}")
@@ -322,7 +369,7 @@ st.title("Token Saver")
 st.caption("Hides personal details, reuses answers, picks the right model and shortens context "
            "before a question reaches the AI model. Every step is shown below.")
 
-ask_tab, how_tab, usage_tab = st.tabs(["Ask", "How it works", "Usage"])
+ask_tab, results_tab, how_tab, usage_tab = st.tabs(["Ask", "Results", "How it works", "Usage"])
 
 with ask_tab:
     fields, actions = st.columns([4, 1])
@@ -363,6 +410,67 @@ with ask_tab:
 
     if st.session_state["result"]:
         render(st.session_state["result"])
+
+with results_tab:
+    st.caption("Measured results from the last run of evaluate.py. This tab only reads the "
+               "saved file. It calls no model.")
+    results, unreadable = None, False
+    try:
+        results = load_results()
+    except Exception:
+        logger.exception("Unable to read eval_results.csv.")
+        unreadable = True
+
+    if unreadable:
+        st.error("eval_results.csv could not be read. Run the evaluation again to replace it.")
+    elif results is None:
+        st.info("No results yet. Run this in the terminal, then reload the page.")
+        st.code("python evaluate.py --limit 3")
+    elif not results["good"]:
+        st.warning("The last evaluation has no completed questions. Check the terminal and run it again.")
+    else:
+        headline = f"{results['saved_share']:.0f}% fewer input tokens"
+        if results["checked"] and not results["mock"]:
+            headline += f", and {results['kept']} of {results['checked']} answers kept the expected fact"
+        st.subheader(headline)
+        note = f"Measured on {results['measured']}, over {len(results['good'])} questions."
+        if results["failed"]:
+            note += f" {results['failed']} more failed and are left out."
+        st.caption(note)
+        if results["mock"]:
+            st.warning("This run was made in mock mode. The token figures are real sizes, but the "
+                       "answers are placeholders, so ignore the quality figures.")
+
+        one, two, three, four = st.columns(4)
+        one.metric("Input tokens, the plain way", f"{results['plain_tokens']:,}")
+        two.metric("Input tokens, Token Saver", f"{results['saver_tokens']:,}",
+                   delta=f"{results['saver_tokens'] - results['plain_tokens']:+,}", delta_color="inverse")
+        three.metric("Answers that kept the fact",
+                     f"{results['kept']} of {results['checked']}" if results["checked"] else "Not checked")
+        four.metric("Judge says same facts",
+                    f"{results['same']} of {results['judged']}" if results["judged"] else "Not run")
+        if results["lost"]:
+            st.warning("Token Saver lost the expected fact on: " + "; ".join(results["lost"]))
+
+        st.subheader("Question by question")
+        number = results["number"]
+        st.table([
+            {"Question": row.get("question", ""),
+             "Tokens, the plain way": number(row, "baseline_tokens"),
+             "Tokens, Token Saver": number(row, "saver_tokens"),
+             "Fact kept": {"True": "yes", "False": "no"}.get(row.get("saver_has_fact"), "not checked"),
+             "Judge": row.get("judge", "")}
+            for row in results["good"]
+        ])
+        with st.expander("Both answers for each question"):
+            for row in results["good"]:
+                st.markdown(f"**{row.get('question', '')}**")
+                st.caption("The plain way")
+                st.write(row.get("baseline_answer", ""))
+                st.caption("Token Saver")
+                st.write(row.get("saver_answer", ""))
+        st.caption("To refresh, run python evaluate.py again and reload this page. "
+                   "The evaluation runs with the cache off.")
 
 with how_tab:
     st.subheader("The seven steps")
