@@ -316,6 +316,12 @@ def render(shown: dict) -> None:
     st.subheader("Answer")
     if saver["truncated"]:
         st.warning("The answer was cut off at the output limit. Raise the limit in the sidebar and ask again.")
+    elif not saver["answer"].strip():
+        if saver["source"] == "cache":
+            st.warning("The saved answer for this question is empty. Press Clear saved answers "
+                       "in the sidebar, then ask again.")
+        else:
+            st.warning("The model returned an empty answer. Ask again. An empty answer is never saved for reuse.")
     st.write(saver["answer"])
     if saver["masked"] and saver["raw_answer"] != saver["answer"]:
         with st.expander("The answer as the model wrote it, before the real values were put back"):
@@ -429,7 +435,13 @@ with results_tab:
     elif not results["good"]:
         st.warning("The last evaluation has no completed questions. Check the terminal and run it again.")
     else:
-        headline = f"{results['saved_share']:.0f}% fewer input tokens"
+        share = round(results["saved_share"])
+        if share > 0:
+            headline = f"{share}% fewer input tokens"
+        elif share < 0:
+            headline = f"{-share}% more input tokens, not fewer"
+        else:
+            headline = "About the same number of input tokens"
         if results["checked"] and not results["mock"]:
             headline += f", and {results['kept']} of {results['checked']} answers kept the expected fact"
         st.subheader(headline)
