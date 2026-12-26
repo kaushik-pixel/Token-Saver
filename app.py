@@ -106,6 +106,13 @@ with st.sidebar:
     options["router"] = st.selectbox(
         "Router", modes, index=modes.index(config.ROUTER_MODE) if config.ROUTER_MODE in modes else 0,
         help="off: always the strong model. simple: built-in rules. routellm: needs RouteLLM and an OpenAI key.")
+    options["concise"] = st.checkbox(
+        "Ask for short answers", value=config.CONCISE_ANSWERS,
+        help="Adds one sentence to the instructions asking the model to be brief.")
+    options["max_output_tokens"] = st.slider(
+        "Limit the answer length (tokens, 0 = no limit)", 0, 4000,
+        int(clamp(config.MAX_OUTPUT_TOKENS, 0, 4000)), 50,
+        help="Answers cost more per token than questions. Too low a limit cuts answers off.")
 
     st.divider()
     st.caption(f"Strong model: {config.STRONG_MODEL}")
@@ -163,7 +170,12 @@ def render(shown: dict) -> None:
                      delta=f"{(base_cost - saver_cost) / base_cost * 100:.0f}%")
     else:
         seven.metric("Cost saved", "Unavailable")
-    eight.metric("Output tokens", f"{saver['output_tokens']:,}")
+    if base:
+        eight.metric("Output tokens", f"{saver['output_tokens']:,}",
+                     delta=f"{saver['output_tokens'] - base['output_tokens']:+,} against the baseline",
+                     delta_color="inverse")
+    else:
+        eight.metric("Output tokens", f"{saver['output_tokens']:,}")
     if base_cost is None or saver_cost is None:
         st.caption("A cost shows as unavailable in mock mode, or when the model is missing from "
                    "LiteLLM's price list. The token figures are still correct.")
@@ -225,6 +237,8 @@ def render(shown: dict) -> None:
 
     # ---- the answer ----
     st.subheader("Answer")
+    if saver["truncated"]:
+        st.warning("The answer was cut off at the output limit. Raise the limit in the sidebar and ask again.")
     st.write(saver["answer"])
     if saver["masked"] and saver["raw_answer"] != saver["answer"]:
         with st.expander("The answer as the model wrote it, before the real values were put back"):
@@ -248,11 +262,13 @@ def render(shown: dict) -> None:
         left, right = st.columns(2)
         with left:
             st.markdown("**Without Token Saver** (strong model, full context, no cache)")
-            st.caption(f"{base['input_tokens']:,} tokens sent, {base['seconds']:.2f} s")
+            st.caption(f"{base['input_tokens']:,} tokens sent, {base['output_tokens']:,} returned, "
+                       f"{base['seconds']:.2f} s")
             st.write(base["answer"])
         with right:
             st.markdown("**With Token Saver**")
-            st.caption(f"{saver['input_tokens']:,} tokens sent, {saver['seconds']:.2f} s")
+            st.caption(f"{saver['input_tokens']:,} tokens sent, {saver['output_tokens']:,} returned, "
+                       f"{saver['seconds']:.2f} s")
             st.write(saver["answer"])
         if verdict:
             if verdict["verdict"] == "same":
@@ -321,7 +337,7 @@ with how_tab:
         {"Step": "2. Cache", "What it does": "Compares the question with saved questions about the same document, by meaning.", "Why": "A close enough match reuses the saved answer, so no model is called."},
         {"Step": "3. Router", "What it does": "Chooses the strong or the cheaper model for this question.", "Why": "Easy questions do not need the expensive model."},
         {"Step": "4. Compression", "What it does": "Removes words the model can do without from long context.", "Why": "Fewer input tokens are paid for."},
-        {"Step": "5. Model call", "What it does": "Sends the masked, shortened text and counts tokens and cost.", "Why": "This is the only step that costs money."},
+        {"Step": "5. Model call", "What it does": "Sends the masked, shortened text, can limit how long the answer is, and counts tokens and cost.", "Why": "This is the only step that costs money, and answer tokens cost the most."},
         {"Step": "6. Restore", "What it does": "Swaps the placeholders in the answer back to the real values.", "Why": "The user sees a normal answer."},
         {"Step": "7. Save and record", "What it does": "Saves the answer for next time and writes a usage record.", "Why": "Savings and spend can be reported per team."},
     ])
@@ -331,7 +347,7 @@ with how_tab:
         {"Place": "This app and its steps", "Sees real details": "Yes", "Reason": "It runs on your machine and has to read the text to mask it."},
         {"Place": "The outside AI provider", "Sees real details": "No", "Reason": "It receives placeholders only, when privacy is on."},
         {"Place": "The usage record (ledger.db)", "Sees real details": "No", "Reason": "It stores the masked question and counts."},
-        {"Place": "The cache (cache.db)", "Sees real details": "Yes", "Reason": "Saved answers hold the restored values. Protect this file."},
+        {"Place": "The cache (cache.db)", "Sees real details": "Only what masking missed", "Reason": "Saved answers keep their placeholders when privacy is on. The file still holds question text and anything the patterns did not catch."},
     ])
 
     st.subheader("Three safety rules built in")
@@ -339,6 +355,7 @@ with how_tab:
         "- A question that itself contains a personal detail is never answered from the cache, "
         "because two questions that differ only by a name look alike.\n"
         "- Saved answers are kept separately for each team and each document.\n"
+        "- Saved answers keep their placeholders. Real values are put back only when an answer is shown.\n"
         "- The real baseline and the quality check also mask personal details when privacy is on."
     )
 
