@@ -1,10 +1,15 @@
 """Find a good CACHE_SIMILARITY for the embedding model on this machine.
 
-    python calibrate_cache.py
+    python calibrate_cache.py              scores only; no AI model is called
+    python calibrate_cache.py --confirm    also tests the double-check on the close pairs
 
 It compares pairs of questions and prints how alike the cache thinks they are.
-No AI model is called and nothing is spent.
+With --confirm it makes one short model call for each pair that scores between
+CACHE_CONFIRM_FROM and CACHE_SIMILARITY.
 """
+import argparse
+import time
+
 import numpy as np
 
 import cache_layer
@@ -53,7 +58,55 @@ def result_at(threshold: float, same: list, different: list) -> tuple:
             sum(1 for value in different if value >= threshold))
 
 
+def test_double_check(same: list, different: list, pause: float) -> None:
+    """Ask the cheaper model about every pair in the band the double-check would look at."""
+    import pipeline   # imported here so the plain run stays free of model code
+
+    low, high = min(config.CACHE_CONFIRM_FROM, config.CACHE_SIMILARITY), config.CACHE_SIMILARITY
+    print("\n" + "=" * 64)
+    print(f"Double-check test: pairs scoring from {low:.2f} up to {high:.2f}\n")
+
+    def ask(pairs, scores, should_match):
+        right = total = 0
+        for value, (a, b) in zip(scores, pairs):
+            if not low <= value < high:
+                continue
+            total += 1
+            try:
+                said_same = pipeline.same_question(a, b)["same"]
+            except Exception as error:
+                print(f"  failed ({type(error).__name__})  {a}  <->  {b}")
+                continue
+            right += said_same == should_match
+            mark = "ok   " if said_same == should_match else "WRONG"
+            print(f"  {mark} said {'yes' if said_same else 'no '}  {value:.2f}  {a}  <->  {b}")
+            time.sleep(pause)
+        return right, total
+
+    print("Same meaning (the check should say yes)")
+    same_right, same_total = ask(SAME, same, True)
+    print("Different meaning (the check should say no)")
+    different_right, different_total = ask(DIFFERENT, different, False)
+
+    direct = sum(1 for value in same if value >= high)
+    wrong_direct = sum(1 for value in different if value >= high)
+    print(f"\nThe check was right on {same_right} of {same_total} rewordings "
+          f"and {different_right} of {different_total} different questions.")
+    print(f"With the double-check on, the cache would catch {direct + same_right} of {len(same)} "
+          f"rewordings and wrongly match {wrong_direct + different_total - different_right} "
+          f"of {len(different)} different questions.")
+    if config.MOCK_LLM:
+        print("Mock mode is on, so the check's answers are placeholders. Set MOCK_LLM=false to test it.")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Find a good cache similarity setting.")
+    parser.add_argument("--confirm", action="store_true",
+                        help="also test the double-check with real model calls")
+    parser.add_argument("--pause", type=float, default=7.0,
+                        help="seconds to wait after each model call, for free-tier limits")
+    args = parser.parse_args()
+
     same = [score(a, b) for a, b in SAME]
     different = [score(a, b) for a, b in DIFFERENT]
 
@@ -86,6 +139,9 @@ def main() -> None:
         print("A wrong answer is worse than a missed saving, so prefer the safe setting.")
     print("\nThese are a dozen pairs about one sample document. Add pairs from your own "
           "questions before trusting the number.")
+
+    if args.confirm:
+        test_double_check(same, different, 0.0 if config.MOCK_LLM else args.pause)
 
 
 if __name__ == "__main__":
