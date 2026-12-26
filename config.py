@@ -1,3 +1,4 @@
+import math
 import os
 
 from dotenv import load_dotenv
@@ -11,7 +12,29 @@ def _text(name: str, default: str = "") -> str:
 
 
 def _flag(name: str, default: str = "false") -> bool:
-    return _text(name, default).lower() == "true"
+    """Read an on/off setting. A blank or unreadable value falls back to the default."""
+    raw = _text(name, default).lower()
+    if raw in ("true", "yes", "on", "1"):
+        return True
+    if raw in ("false", "no", "off", "0"):
+        return False
+    if raw:
+        print(f"Warning: {name}={raw!r} in .env is not true or false. Using {default}.")
+    return default == "true"
+
+
+def _number(name: str, default: str, kind=float):
+    """Read a number. A blank or unreadable value falls back to the default."""
+    raw = _text(name, default)
+    try:
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError(raw)
+        return kind(value)
+    except ValueError:
+        if raw:
+            print(f"Warning: {name}={raw!r} in .env is not a number. Using {default}.")
+        return kind(float(default))
 
 
 STRONG_MODEL = os.environ["STRONG_MODEL"]
@@ -28,28 +51,28 @@ USE_COMPRESSION = _flag("USE_COMPRESSION", "true")
 # Router: "off" (always the strong model), "simple" (built-in rules) or "routellm".
 # USE_ROUTER=true is still understood and means "routellm".
 ROUTER_MODE = _text("ROUTER_MODE", "routellm" if _flag("USE_ROUTER") else "off").lower()
-ROUTER_THRESHOLD = float(_text("ROUTER_THRESHOLD", "0.11593"))
+ROUTER_THRESHOLD = _number("ROUTER_THRESHOLD", "0.11593")
 
 # How alike two questions must be (0 to 1) before a saved answer is reused.
-CACHE_SIMILARITY = float(_text("CACHE_SIMILARITY", "0.90"))
+CACHE_SIMILARITY = _number("CACHE_SIMILARITY", "0.90")
 
 # Double-check: when a saved question is close but below CACHE_SIMILARITY, ask the cheaper
 # model whether the two questions are the same, and reuse the answer only on a yes.
 CACHE_CONFIRM = _flag("CACHE_CONFIRM")
-CACHE_CONFIRM_FROM = float(_text("CACHE_CONFIRM_FROM", "0.70"))   # lowest score worth checking
+CACHE_CONFIRM_FROM = _number("CACHE_CONFIRM_FROM", "0.70")   # lowest score worth checking
 
 # Relevance: send only the parts of a long document that match the question.
 USE_SELECTION = _flag("USE_SELECTION")
-SELECT_TOP_K = int(_text("SELECT_TOP_K", "3"))           # how many parts to keep
-SELECT_MIN_WORDS = int(_text("SELECT_MIN_WORDS", "300"))  # shorter context is left whole
+SELECT_TOP_K = _number("SELECT_TOP_K", "3", int)           # how many parts to keep
+SELECT_MIN_WORDS = _number("SELECT_MIN_WORDS", "300", int)  # shorter context is left whole
 
-COMPRESS_RATE = float(_text("COMPRESS_RATE", "0.5"))
-COMPRESS_MIN_WORDS = int(_text("COMPRESS_MIN_WORDS", "200"))
+COMPRESS_RATE = _number("COMPRESS_RATE", "0.5")
+COMPRESS_MIN_WORDS = _number("COMPRESS_MIN_WORDS", "200", int)
 
-REQUEST_TIMEOUT = int(_text("REQUEST_TIMEOUT", "90"))
+REQUEST_TIMEOUT = _number("REQUEST_TIMEOUT", "90", int)
 
 # Output. Providers charge more for each token the model writes than for each token you send.
-MAX_OUTPUT_TOKENS = int(_text("MAX_OUTPUT_TOKENS", "0"))   # 0 = no limit
+MAX_OUTPUT_TOKENS = _number("MAX_OUTPUT_TOKENS", "0", int)   # 0 = no limit
 CONCISE_ANSWERS = _flag("CONCISE_ANSWERS")                 # ask the model to be brief
 REASONING_EFFORT = _text("REASONING_EFFORT", "")           # none, low, medium or high; empty = provider default
 CONCISE_INSTRUCTION = (
