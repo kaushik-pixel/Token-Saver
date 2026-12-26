@@ -262,7 +262,11 @@ def answer(question: str, context: str = "", team: str = "default",
         detail += "; THE ANSWER WAS CUT OFF AT THE LIMIT"
     if out["provider_cached_tokens"]:
         detail += f"; the provider reused {out['provider_cached_tokens']:,} tokens from its own cache"
-    _note(steps, "5. Model call", "cut off" if out["truncated"] else "answered", detail, started)
+    empty = not result["answer"].strip()
+    if empty:
+        detail += "; the model returned an empty answer"
+    _note(steps, "5. Model call",
+          "cut off" if out["truncated"] else ("empty answer" if empty else "answered"), detail, started)
 
     # 6. Restore: put the real values back into the answer
     started = time.perf_counter()
@@ -274,7 +278,8 @@ def answer(question: str, context: str = "", team: str = "default",
 
     # 7. Save the answer for next time and record what happened
     started = time.perf_counter()
-    if use_cache and not out["truncated"]:
+    worth_saving = use_cache and not out["truncated"] and not empty
+    if worth_saving:
         # Saved as the model wrote it. With privacy on, that means placeholders, not real values.
         cache_layer.store(question, result["answer"], cache_scope)
     ledger.record(
@@ -288,14 +293,18 @@ def answer(question: str, context: str = "", team: str = "default",
     if out["masked"]:
         ledger.record_redactions(team, out["masked"])
     ledger.record_saving(team, baseline_tokens, out["input_tokens"])
-    if use_cache and not out["truncated"]:
+    if worth_saving:
         outcome = "saved to cache"
         detail = ("the answer is saved with its placeholders, so the cache holds no masked value"
                   if table else "the answer is saved for next time")
     else:
         outcome = "recorded"
-        detail = ("a cut-off answer is never saved" if out["truncated"]
-                  else "this answer is not saved for reuse")
+        if out["truncated"]:
+            detail = "a cut-off answer is never saved"
+        elif empty:
+            detail = "an empty answer is never saved"
+        else:
+            detail = "this answer is not saved for reuse"
     _note(steps, "7. Save and record", outcome,
           detail + ". The usage record stores the masked question", started)
 
