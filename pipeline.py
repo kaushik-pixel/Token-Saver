@@ -120,7 +120,9 @@ def answer(question: str, context: str = "", team: str = "default",
     # 2. Cache: has a question with the same meaning been answered for this document?
     started = time.perf_counter()
     document = hashlib.sha256(context.encode("utf-8")).hexdigest()[:16] if context else "general"
-    cache_scope = scope or f"{team}:{document}"
+    # The document is always part of the scope, so an answer about one document
+    # is never reused for another, even when a caller passes its own scope name.
+    cache_scope = f"{scope or team}:{document}"
     # Answers saved with placeholders are kept apart from answers saved without them.
     cache_scope += f"|privacy={int(bool(opts['redact']))}{int(bool(opts['names']))}"
     if config.MOCK_LLM:
