@@ -53,7 +53,7 @@ sequenceDiagram
 | Token Saver and its steps | Yes | It runs on your machine and must read the text to mask it |
 | The outside AI provider | No | It receives placeholders only, when privacy is on |
 | The usage record, `ledger.db` | No | It stores the masked question and counts |
-| The cache, `cache.db` | Yes | Saved answers hold the restored values, so keep this file private |
+| The cache, `cache.db` | Only what masking missed | Saved answers keep their placeholders when privacy is on. The file still holds question text, so keep it private |
 
 ## Quick start
 
@@ -140,6 +140,9 @@ All settings live in `.env`. Each step can also be switched per question from th
 | `COMPRESS_RATE` | `0.5` | Share of the context to keep |
 | `COMPRESS_MIN_WORDS` | `200` | Shorter context is sent unchanged |
 | `ROUTER_MODE` | `off` | `off`, `simple` (built-in rules) or `routellm` |
+| `MAX_OUTPUT_TOKENS` | `0` | Longest answer allowed, in tokens. `0` means no limit |
+| `CONCISE_ANSWERS` | `false` | `true` asks the model to be brief |
+| `REASONING_EFFORT` | empty | `none`, `low`, `medium` or `high`. Empty keeps the provider's default |
 
 ## Project layout
 
