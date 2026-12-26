@@ -172,6 +172,8 @@ All settings live in `.env`. Each step can also be switched per question from th
 | `MAX_OUTPUT_TOKENS` | `0` | Longest answer allowed, in tokens. `0` means no limit |
 | `CONCISE_ANSWERS` | `false` | `true` asks the model to be brief |
 | `REASONING_EFFORT` | empty | `none`, `low`, `medium` or `high`. Empty keeps the provider's default |
+| `CACHE_CONFIRM` | `false` | `true` asks the cheaper model to confirm matches that score a little lower |
+| `CACHE_CONFIRM_FROM` | `0.70` | Lowest score worth checking |
 
 ## Project layout
 
