@@ -33,6 +33,11 @@ ROUTER_THRESHOLD = float(_text("ROUTER_THRESHOLD", "0.11593"))
 # How alike two questions must be (0 to 1) before a saved answer is reused.
 CACHE_SIMILARITY = float(_text("CACHE_SIMILARITY", "0.90"))
 
+# Relevance: send only the parts of a long document that match the question.
+USE_SELECTION = _flag("USE_SELECTION")
+SELECT_TOP_K = int(_text("SELECT_TOP_K", "3"))           # how many parts to keep
+SELECT_MIN_WORDS = int(_text("SELECT_MIN_WORDS", "300"))  # shorter context is left whole
+
 COMPRESS_RATE = float(_text("COMPRESS_RATE", "0.5"))
 COMPRESS_MIN_WORDS = int(_text("COMPRESS_MIN_WORDS", "200"))
 
