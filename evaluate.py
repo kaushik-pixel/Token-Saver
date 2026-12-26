@@ -43,8 +43,10 @@ def has_fact(answer: str, expected: list) -> bool:
     return False
 
 
-def run(questions: list, context: str, use_judge: bool, use_cache: bool, pause: float) -> list:
+def run(questions: list, context: str, use_judge: bool, use_cache: bool, pause: float,
+        extra_options=None) -> list:
     options = {"cache": use_cache}
+    options.update(extra_options or {})
     rows = []
     for number, item in enumerate(questions, start=1):
         question, expected = item["question"], item.get("expected", [])
@@ -144,6 +146,9 @@ def main() -> None:
     parser.add_argument("--no-judge", action="store_true", help="skip the judge call")
     parser.add_argument("--cache", action="store_true",
                         help="leave the cache on (off by default so every run is measured the same way)")
+    parser.add_argument("--select", action="store_true",
+                        help="switch the relevance step on for this run")
+    parser.add_argument("--top-k", type=int, default=0, help="parts to keep when --select is used")
     parser.add_argument("--out", default="eval_results.csv", help="where to save the detailed results")
     args = parser.parse_args()
 
@@ -163,7 +168,15 @@ def main() -> None:
     print(f"{len(questions)} questions, about {calls} model calls, "
           f"roughly {calls * pause / 60:.0f} minutes of waiting between calls.\n")
 
-    rows = run(questions, context, use_judge=not args.no_judge, use_cache=args.cache, pause=pause)
+    extra = {}
+    if args.select:
+        extra["select"] = True
+        if args.top_k:
+            extra["select_top_k"] = args.top_k
+        print("Relevance step: on for this run.\n")
+
+    rows = run(questions, context, use_judge=not args.no_judge, use_cache=args.cache, pause=pause,
+               extra_options=extra)
 
     columns = ["question", "baseline_tokens", "saver_tokens", "baseline_cost", "saver_cost", "source",
                "model", "masked", "baseline_has_fact", "saver_has_fact", "judge",
