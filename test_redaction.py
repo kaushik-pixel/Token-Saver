@@ -9,6 +9,10 @@ RECORDS = [
     ("Write to a.rao@mail.example.org and a.rao@mail.example.org again.", 1),
     ("The gift was 5,000 on 12/03/2026, invoice 20261225.", 0),
     ("Office line (020) 7946 0958, mobile 9876543210.", 2),
+    ("Fifteen-digit card 3782 822463 10005 is also on file.", 1),
+    ("Social security number 123-45-6789, phone 843.555.1234.", 2),
+    ("Call +91 98765 43210 24 hours a day, or 843-555-1234 before 2027.", 2),
+    ("Ticket 2026 9876543210 was raised from 192.168.100.200.", 1),
 ]
 
 planted = caught = 0
