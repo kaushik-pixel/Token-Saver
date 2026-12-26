@@ -6,6 +6,21 @@ Before a question reaches the model, Token Saver hides personal details, reuses 
 answer when it can, picks a suitable model, and shortens long context. A demo page shows
 every step and what it saved.
 
+## Results so far
+
+Measured with `evaluate.py` on the built-in sample document, using a Gemini free-tier key.
+
+| Measure | The plain way | With Token Saver |
+| --- | --- | --- |
+| Input tokens, 3 questions | 2,033 | 1,301 |
+| Cost, by LiteLLM's price list | $0.000770 | $0.000538 |
+| Answers containing the expected fact | 3 of 3 | 3 of 3 |
+
+That is **36% fewer input tokens** with every answer intact, and a second model judged all
+three pairs of answers to state the same facts. The saving here comes from compression alone:
+the cache, the router and the relevance step were off. Three questions on one short document
+is a small sample.
+
 ## How it works
 
 ```mermaid
@@ -14,7 +29,7 @@ flowchart LR
     P --> C{"Cache<br/>asked before?"}
     C -- "yes" --> H(["Saved answer<br/>no model call"])
     C -- "no" --> R["Router<br/>pick a model"]
-    R --> X["Compression<br/>shorten context"]
+    R --> X["Relevance and compression<br/>shorten context"]
     X --> M["Model call<br/>count tokens and cost"]
     M --> S["Restore<br/>real values back"]
     S --> L["Save and record"]
@@ -26,8 +41,9 @@ flowchart LR
 | 1. Privacy | `redact_layer.py` | Swaps emails, phone, card and ID numbers for placeholders such as `[EMAIL_1]`. Names are optional | The outside provider never receives the real details |
 | 2. Cache | `cache_layer.py` | Compares the question, by meaning, with saved questions about the same document | A close match reuses the saved answer, so no model is called |
 | 3. Router | `router_layer.py` | Chooses the strong or the cheaper model | Easy questions do not need the expensive model |
-| 4. Compression | `compress_layer.py` | Removes words the model can do without from long context | Fewer input tokens are paid for |
-| 5. Model call | `llm_layer.py` | Sends the text, retries when the provider is busy, counts tokens and cost | The only step that costs money |
+| 4a. Relevance (optional) | `select_layer.py` | Splits a long document into parts and keeps only those closest in meaning to the question | Most of a long document has nothing to do with any one question |
+| 4b. Compression | `compress_layer.py` | Removes words the model can do without from what is left | Fewer input tokens are paid for |
+| 5. Model call | `llm_layer.py` | Sends the text, retries when the provider is busy, can limit the answer length, counts tokens and cost | The only step that costs money |
 | 6. Restore | `redact_layer.py` | Puts the real values back into the answer | The user sees a normal answer |
 | 7. Save and record | `ledger.py` | Saves the answer and writes a usage record | Savings and spend can be reported per team |
 
@@ -80,10 +96,11 @@ The page has three tabs: **Ask**, **How it works** and **Usage**.
 For every question the Ask tab shows:
 
 - tokens and cost without Token Saver, with it, and the difference
-- a table of the seven steps, with what each one did and how long it took
-- the context as it was, after masking, and as sent, with removed words struck through
+- a table of every step, with what it did and how long it took
+- the context as it was, after masking, and as sent, with removed text struck through
+- which parts of the document were kept or dropped, with their scores
 - the exact text the model received
-- the closest saved question and its similarity score
+- the saved question a cache hit matched, and its similarity score
 - optionally, the real baseline answer and a check that the two answers agree
 
 The sidebar switches each step on or off for the next question.
@@ -92,37 +109,46 @@ The sidebar switches each step on or off for the next question.
 
 1. Click **Load the sample document**, then **Ask**. The context is masked and shortened.
 2. Change the question to "How many annual leave days do full-time staff receive?" and ask again. It is answered from the cache.
-3. Switch compression off in the sidebar and ask something new. The token count goes back up.
+3. Switch on **Relevance** in the sidebar and ask something new. Only the matching parts are sent.
 
 ## Example output
 
-`python main.py` prints one block like this for each question. Your numbers will differ.
+`python main.py` prints one block like this for each question, with your own token counts.
 
 ```text
 [model] How many days of annual leave does a full-time employee get?
     1. Privacy           masked             2 EMAIL, 1 CARD, 1 PAN, 1 PHONE replaced with placeholders
     2. Cache             miss               nothing is saved for this document yet
     3. Router            <strong model>     router is off, so the strong model is used
-    4. Compression       shortened          context cut from 419 to 281 tokens (kept about 50% of the tokens)
-    5. Model call        answered           406 tokens sent, 14 tokens returned
+    4a. Relevance        off                switched off for this question
+    4b. Compression      shortened          context cut from ... to ... tokens (kept about 50% of the tokens)
+    5. Model call        answered           ... tokens sent, ... tokens returned
     6. Restore           restored           placeholders in the answer were swapped back
-    7. Save and record   saved to cache     the usage record stores the masked question, never the personal details
-    tokens without help: 549   tokens sent: 406
+    7. Save and record   saved to cache     the answer is saved with its placeholders
 ```
+
 ## Measuring it
 
 `evaluate.py` answers a fixed set of questions twice, once the plain way (strong model, full
 context) and once through Token Saver, then compares tokens, cost and the answers.
 
 ```bash
-python evaluate.py --limit 3       # a short first run
-python evaluate.py                 # all twelve built-in questions
+python evaluate.py --limit 3            # a short first run
+python evaluate.py                      # all twelve built-in questions
+python evaluate.py --limit 3 --select   # the same, with the relevance step on
 python evaluate.py --questions my_questions.json --context my_document.txt
 ```
 
-It prints a headline such as "25% fewer input tokens, and 11 of 12 answers kept the expected
-fact", lists any question where the fact was lost, and saves every answer to `eval_results.csv`.
-The cache is off during evaluation, so the figure reflects compression, routing and masking.
+It prints a headline, lists any question where the expected fact was lost, and saves every
+answer to `eval_results.csv`. The cache is off during evaluation, so every run is measured
+the same way.
+
+`calibrate_cache.py` helps choose `CACHE_SIMILARITY`. It scores pairs of questions that mean
+the same thing and pairs that only look alike, then suggests a setting. It calls no AI model.
+
+```bash
+python calibrate_cache.py
+```
 
 ## Settings
 
@@ -136,6 +162,9 @@ All settings live in `.env`. Each step can also be switched per question from th
 | `USE_NAME_MODEL` | `false` | Also mask people's names (needs `presidio-analyzer`) |
 | `USE_CACHE` | `true` | Reuse saved answers |
 | `CACHE_SIMILARITY` | `0.90` | How alike two questions must be, from 0 to 1 |
+| `USE_SELECTION` | `false` | Send only the parts of a long document that match the question |
+| `SELECT_TOP_K` | `3` | How many parts to keep |
+| `SELECT_MIN_WORDS` | `300` | Shorter context is left whole |
 | `USE_COMPRESSION` | `true` | Shorten long context |
 | `COMPRESS_RATE` | `0.5` | Share of the context to keep |
 | `COMPRESS_MIN_WORDS` | `200` | Shorter context is sent unchanged |
@@ -149,18 +178,21 @@ All settings live in `.env`. Each step can also be switched per question from th
 ```text
 Token-Saver/
 ├── app.py               the demo page
-├── pipeline.py          runs the seven steps in order
+├── pipeline.py          runs the steps in order
 ├── redact_layer.py      step 1 and step 6: mask and restore
 ├── cache_layer.py       step 2: semantic cache
 ├── router_layer.py      step 3: model choice
-├── compress_layer.py    step 4: context compression
+├── select_layer.py      step 4a: keep only the matching parts (optional)
+├── compress_layer.py    step 4b: context compression
 ├── llm_layer.py         step 5: the model call
 ├── ledger.py            step 7: usage records
 ├── config.py            reads the settings
 ├── sample_data.py       a made-up document for the demo
 ├── main.py              terminal run
-├── service.py           HTTP endpoint (no login; keep it local)
+├── evaluate.py          measures the saving and checks the answers
+├── calibrate_cache.py   helps choose the cache similarity setting
 ├── test_redaction.py    privacy layer check
+├── service.py           HTTP endpoint (no login; keep it local)
 ├── requirements.txt
 └── .env.example
 ```
@@ -178,10 +210,14 @@ Token-Saver/
 
 - The privacy layer does not catch everything. Unusual formats pass through, and names are the least reliable type.
 - Masking can break a task that needs the real value, such as working out an age from a date of birth.
+- The relevance step can drop the part that held the answer. Requests for a summary or a translation are sent whole.
 - Savings depend on the traffic: the cache helps only when questions repeat, and compression only when context is long.
 - This is a proof of concept. It is an extra safeguard, not proof of compliance.
 
 ## Testing status
 
-The privacy layer was run for real on made-up records. The pipeline and the page logic were
-run against stand-ins for the model, the embedding model, the compressor and Streamlit.
+Run for real on macOS with Python 3.9 and a Gemini free-tier key: the demo page, privacy
+masking, the cache, compression, the model call and the evaluation script.
+
+Not yet run for real: the relevance step, the answer-length settings, name masking with
+Presidio, and the RouteLLM router. These were only run against stand-ins.
