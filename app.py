@@ -94,6 +94,11 @@ with st.sidebar:
         "How alike two questions must be", 0.50, 1.00,
         float(clamp(config.CACHE_SIMILARITY, 0.50, 1.00)), 0.01,
         help="Higher means fewer, safer cache hits.")
+    options["select"] = st.checkbox(
+        "Relevance: send only the matching parts", value=config.USE_SELECTION,
+        help="Splits a long document into parts and sends only those closest in meaning to the question.")
+    options["select_top_k"] = st.slider(
+        "Parts of the document to keep", 1, 10, int(clamp(config.SELECT_TOP_K, 1, 10)), 1)
     options["compress"] = st.checkbox("Compression: shorten long context", value=config.USE_COMPRESSION)
     options["compress_rate"] = st.slider(
         "Share of the context to keep", 0.20, 0.90,
@@ -138,7 +143,9 @@ def render(shown: dict) -> None:
 
     st.divider()
     if saver["source"] == "cache":
-        st.success("Answered from the cache. No model was called, so this question cost nothing.")
+        st.success("Answered from the cache. No model was called, so this question cost nothing. "
+                   f"It matched the saved question \"{saver['cache']['matched_question']}\" "
+                   f"with similarity {saver['cache']['similarity']:.2f}.")
     else:
         st.info(f"Answered by {saver['model']}.")
 
@@ -201,21 +208,31 @@ def render(shown: dict) -> None:
         third.metric("Sent to the model", f"{len(final.split()):,} words",
                      delta=f"{llm_layer.estimate_tokens(final):,} tokens", delta_color="off")
 
-        removed, view_original, view_masked, view_sent = st.tabs(
-            ["What compression removed", "Original", "After privacy masking", "Sent to the model"])
+        removed, view_parts, view_original, view_masked, view_sent = st.tabs(
+            ["What was removed", "Parts kept or dropped", "Original", "After privacy masking",
+             "Sent to the model"])
         with removed:
-            if saver["compressed"]:
+            if masked != final:
                 picture = diff_html(masked, final)
                 if picture:
-                    st.caption("Struck-through words were removed. Highlighted pieces are words "
-                               "the compressor rewrote.")
+                    st.caption("Struck-through text was removed by the relevance step or by "
+                               "compression. Highlighted pieces are words the compressor rewrote.")
                     st.markdown(picture, unsafe_allow_html=True)
                 else:
                     st.info("This document is too long to compare word by word. "
                             "See the other tabs for the before and after text.")
             else:
-                st.info("The context was sent without compression: "
-                        + next((s["detail"] for s in saver["steps"] if s["step"].startswith("4.")), ""))
+                st.info("The context was sent whole. Compression: "
+                        + next((s["detail"] for s in saver["steps"] if s["step"].startswith("4b.")), ""))
+        with view_parts:
+            selection = saver["selection"]
+            if selection["selected"]:
+                st.caption(f"The document was split into {selection['total']} parts and the "
+                           f"{selection['kept']} closest in meaning to the question were sent.")
+                st.table(selection["parts"])
+            else:
+                st.info("Every part was sent. Relevance step: "
+                        + (selection["reason"] or "switched off for this question"))
         with view_original:
             st.markdown(box_html(original), unsafe_allow_html=True)
         with view_masked:
@@ -336,7 +353,8 @@ with how_tab:
         {"Step": "1. Privacy", "What it does": "Finds emails, phone, card and ID numbers (and names, if switched on) and swaps each for a placeholder such as [EMAIL_1].", "Why": "The outside AI provider never receives the real details."},
         {"Step": "2. Cache", "What it does": "Compares the question with saved questions about the same document, by meaning.", "Why": "A close enough match reuses the saved answer, so no model is called."},
         {"Step": "3. Router", "What it does": "Chooses the strong or the cheaper model for this question.", "Why": "Easy questions do not need the expensive model."},
-        {"Step": "4. Compression", "What it does": "Removes words the model can do without from long context.", "Why": "Fewer input tokens are paid for."},
+        {"Step": "4a. Relevance (optional)", "What it does": "Splits a long document into parts and keeps only those closest in meaning to the question.", "Why": "Most of a long document has nothing to do with any one question."},
+        {"Step": "4b. Compression", "What it does": "Removes words the model can do without from long context.", "Why": "Fewer input tokens are paid for."},
         {"Step": "5. Model call", "What it does": "Sends the masked, shortened text, can limit how long the answer is, and counts tokens and cost.", "Why": "This is the only step that costs money, and answer tokens cost the most."},
         {"Step": "6. Restore", "What it does": "Swaps the placeholders in the answer back to the real values.", "Why": "The user sees a normal answer."},
         {"Step": "7. Save and record", "What it does": "Saves the answer for next time and writes a usage record.", "Why": "Savings and spend can be reported per team."},
