@@ -94,6 +94,13 @@ with st.sidebar:
         "How alike two questions must be", 0.50, 1.00,
         float(clamp(config.CACHE_SIMILARITY, 0.50, 1.00)), 0.01,
         help="Higher means fewer, safer cache hits.")
+    options["cache_confirm"] = st.checkbox(
+        "Double-check near matches", value=config.CACHE_CONFIRM,
+        help="When a saved question is close but not close enough, ask the cheaper model "
+             "whether the two questions are the same.")
+    options["cache_confirm_from"] = st.slider(
+        "Check matches scoring at least", 0.40, 0.95,
+        float(clamp(config.CACHE_CONFIRM_FROM, 0.40, 0.95)), 0.01)
     options["select"] = st.checkbox(
         "Relevance: send only the matching parts", value=config.USE_SELECTION,
         help="Splits a long document into parts and sends only those closest in meaning to the question.")
@@ -143,9 +150,15 @@ def render(shown: dict) -> None:
 
     st.divider()
     if saver["source"] == "cache":
-        st.success("Answered from the cache. No model was called, so this question cost nothing. "
-                   f"It matched the saved question \"{saver['cache']['matched_question']}\" "
+        matched = (f"It matched the saved question \"{saver['cache']['matched_question']}\" "
                    f"with similarity {saver['cache']['similarity']:.2f}.")
+        if saver["cache"]["confirmed"]:
+            st.success("Answered from the cache after a quick check. The cheaper model confirmed "
+                       "that this question asks the same thing as a saved one, so only that "
+                       "short check was paid for. " + matched)
+        else:
+            st.success("Answered from the cache. No model was called, so this question cost "
+                       "nothing. " + matched)
     else:
         st.info(f"Answered by {saver['model']}.")
 
@@ -243,7 +256,7 @@ def render(shown: dict) -> None:
         with view_sent:
             st.markdown(box_html(final), unsafe_allow_html=True)
     elif saver["source"] == "cache":
-        st.caption("Nothing was sent to a model for this question, so there is no context to show.")
+        st.caption("The document was not sent to a model for this question, so there is no context to show.")
 
     # ---- the exact text sent ----
     if saver["sent_text"]:
@@ -270,6 +283,10 @@ def render(shown: dict) -> None:
             st.progress(float(clamp(cache["similarity"], 0.0, 1.0)))
             st.caption(f"Similarity {cache['similarity']:.2f}. A match needs {cache['threshold']:.2f}. "
                        f"{cache['entries']} saved question(s) for this document.")
+            if cache["checked"]:
+                st.caption("Because the score was close, the cheaper model was asked whether the two "
+                           f"questions are the same. It said {'yes' if cache['confirmed'] else 'no'}. "
+                           f"The check used {cache['check_tokens']:,} tokens.")
         else:
             st.caption("No questions were saved for this document yet. This answer has now been saved.")
 
@@ -351,7 +368,7 @@ with how_tab:
     st.subheader("The seven steps")
     st.table([
         {"Step": "1. Privacy", "What it does": "Finds emails, phone, card and ID numbers (and names, if switched on) and swaps each for a placeholder such as [EMAIL_1].", "Why": "The outside AI provider never receives the real details."},
-        {"Step": "2. Cache", "What it does": "Compares the question with saved questions about the same document, by meaning.", "Why": "A close enough match reuses the saved answer, so no model is called."},
+        {"Step": "2. Cache", "What it does": "Compares the question with saved questions about the same document, by meaning. A close but uncertain match can be double-checked by the cheaper model.", "Why": "A close enough match reuses the saved answer, so no model is called."},
         {"Step": "3. Router", "What it does": "Chooses the strong or the cheaper model for this question.", "Why": "Easy questions do not need the expensive model."},
         {"Step": "4a. Relevance (optional)", "What it does": "Splits a long document into parts and keeps only those closest in meaning to the question.", "Why": "Most of a long document has nothing to do with any one question."},
         {"Step": "4b. Compression", "What it does": "Removes words the model can do without from long context.", "Why": "Fewer input tokens are paid for."},
