@@ -9,6 +9,7 @@ import ledger
 import llm_layer
 import redact_layer
 import router_layer
+import select_layer
 
 
 def default_options() -> dict:
@@ -18,6 +19,8 @@ def default_options() -> dict:
         "names": config.USE_NAME_MODEL,
         "cache": config.USE_CACHE,
         "cache_similarity": config.CACHE_SIMILARITY,
+        "select": config.USE_SELECTION,
+        "select_top_k": config.SELECT_TOP_K,
         "compress": config.USE_COMPRESSION,
         "compress_rate": config.COMPRESS_RATE,
         "compress_min_words": config.COMPRESS_MIN_WORDS,
@@ -68,6 +71,8 @@ def answer(question: str, context: str = "", team: str = "default",
                   "threshold": opts["cache_similarity"], "entries": 0},
         "route": {"mode": opts["router"], "reason": ""},
         "truncated": False, "provider_cached_tokens": 0,
+        "selected_context": context,
+        "selection": {"selected": False, "reason": "", "parts": [], "kept": 0, "total": 0},
         "steps": steps, "options": opts,
     }
 
@@ -138,23 +143,36 @@ def answer(question: str, context: str = "", team: str = "default",
     out["route"] = {"mode": route["mode"], "reason": route["reason"]}
     _note(steps, "3. Router", route["model"], route["reason"], started)
 
-    # 4. Compression: shorten the masked context, never the question
+    # 4a. Relevance: keep only the parts of the document that match the question
+    started = time.perf_counter()
+    working_context = safe_context
+    if opts["select"]:
+        picked = select_layer.choose(safe_question, safe_context, opts["select_top_k"])
+        working_context = picked["text"]
+        out["selection"] = {key: picked[key] for key in ("selected", "reason", "parts", "kept", "total")}
+        _note(steps, "4a. Relevance", "selected" if picked["selected"] else "unchanged",
+              picked["reason"], started)
+    else:
+        _note(steps, "4a. Relevance", "off", "switched off for this question", started)
+    out["selected_context"] = working_context
+
+    # 4b. Compression: shorten what is left, never the question
     started = time.perf_counter()
     if opts["compress"]:
-        short = compress_layer.shorten(safe_context, opts["compress_rate"], opts["compress_min_words"])
+        short = compress_layer.shorten(working_context, opts["compress_rate"], opts["compress_min_words"])
     else:
-        short = {"text": safe_context, "tokens_before": 0, "tokens_after": 0,
+        short = {"text": working_context, "tokens_before": 0, "tokens_after": 0,
                  "compressed": False, "reason": "switched off for this question"}
     out.update(compressed=short["compressed"], compressed_context=short["text"],
                context_tokens_before=short["tokens_before"],
                context_tokens_after=short["tokens_after"],
                tokens_removed=short["tokens_before"] - short["tokens_after"])
     if short["compressed"]:
-        _note(steps, "4. Compression", "shortened",
+        _note(steps, "4b. Compression", "shortened",
               f"context cut from {short['tokens_before']:,} to {short['tokens_after']:,} tokens "
               f"({short['reason']})", started)
     else:
-        _note(steps, "4. Compression", "unchanged", short["reason"], started)
+        _note(steps, "4b. Compression", "unchanged", short["reason"], started)
 
     # 5. The paid call: only masked, shortened text leaves this machine
     started = time.perf_counter()
