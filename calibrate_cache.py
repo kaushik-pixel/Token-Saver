@@ -67,7 +67,7 @@ def test_double_check(same: list, different: list, pause: float) -> None:
     print(f"Double-check test: pairs scoring from {low:.2f} up to {high:.2f}\n")
 
     def ask(pairs, scores, should_match):
-        right = total = 0
+        right = total = said_yes = 0
         for value, (a, b) in zip(scores, pairs):
             if not low <= value < high:
                 continue
@@ -78,22 +78,24 @@ def test_double_check(same: list, different: list, pause: float) -> None:
                 print(f"  failed ({type(error).__name__})  {a}  <->  {b}")
                 continue
             right += said_same == should_match
+            said_yes += said_same
             mark = "ok   " if said_same == should_match else "WRONG"
             print(f"  {mark} said {'yes' if said_same else 'no '}  {value:.2f}  {a}  <->  {b}")
             time.sleep(pause)
-        return right, total
+        return right, total, said_yes
 
     print("Same meaning (the check should say yes)")
-    same_right, same_total = ask(SAME, same, True)
+    same_right, same_total, same_yes = ask(SAME, same, True)
     print("Different meaning (the check should say no)")
-    different_right, different_total = ask(DIFFERENT, different, False)
+    different_right, different_total, different_yes = ask(DIFFERENT, different, False)
 
     direct = sum(1 for value in same if value >= high)
     wrong_direct = sum(1 for value in different if value >= high)
     print(f"\nThe check was right on {same_right} of {same_total} rewordings "
           f"and {different_right} of {different_total} different questions.")
-    print(f"With the double-check on, the cache would catch {direct + same_right} of {len(same)} "
-          f"rewordings and wrongly match {wrong_direct + different_total - different_right} "
+    # Only a "yes" reuses an answer. A failed check falls back to a normal call.
+    print(f"With the double-check on, the cache would catch {direct + same_yes} of {len(same)} "
+          f"rewordings and wrongly match {wrong_direct + different_yes} "
           f"of {len(different)} different questions.")
     if config.MOCK_LLM:
         print("Mock mode is on, so the check's answers are placeholders. Set MOCK_LLM=false to test it.")
