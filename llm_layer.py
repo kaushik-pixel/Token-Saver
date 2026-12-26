@@ -15,11 +15,21 @@ logger = logging.getLogger(__name__)
 RETRY_WAITS = [3, 7, 15]   # seconds to wait before the 2nd, 3rd and 4th attempt
 
 
-def _messages(user_message: str) -> list:
+def _messages(user_message: str, concise: bool = False) -> list:
+    system = config.SYSTEM_PROMPT
+    if concise:
+        system += " " + config.CONCISE_INSTRUCTION
     return [
-        {"role": "system", "content": config.SYSTEM_PROMPT},
+        {"role": "system", "content": system},
         {"role": "user", "content": user_message},
     ]
+
+
+def _cached_tokens(usage) -> int:
+    """Input tokens the provider says it reused from its own prompt cache, if it reports any."""
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", 0) if details else 0
+    return int(cached or getattr(usage, "cache_read_input_tokens", 0) or 0)
 
 
 def estimate_tokens(text: str, with_system_prompt: bool = False, model: str = "") -> int:
@@ -47,11 +57,12 @@ def price(model: str, input_tokens: int, output_tokens: int):
         return None
 
 
-def _call(model: str, messages: list):
+def _call(model: str, messages: list, extra: dict):
     """Call the model, trying again when the provider is busy, rate-limited or slow."""
     for attempt in range(len(RETRY_WAITS) + 1):
         try:
-            return completion(model=model, messages=messages, timeout=config.REQUEST_TIMEOUT)
+            return completion(model=model, messages=messages,
+                              timeout=config.REQUEST_TIMEOUT, **extra)
         except (RateLimitError, ServiceUnavailableError, LiteLLMTimeout, TimeoutError):
             if attempt == len(RETRY_WAITS):
                 logger.exception("LLM request failed after all retries. Model: %s", model)
@@ -62,9 +73,22 @@ def _call(model: str, messages: list):
             time.sleep(wait)
 
 
-def ask(model: str, user_message: str) -> dict:
-    """Send one message. Return the answer with its token counts, cost and time."""
-    messages = _messages(user_message)
+def ask(model: str, user_message: str, max_output_tokens=None, concise=None,
+        reasoning_effort=None) -> dict:
+    """Send one message. Return the answer with its token counts, cost and time.
+
+    The three optional settings fall back to .env when left as None.
+    """
+    max_output_tokens = config.MAX_OUTPUT_TOKENS if max_output_tokens is None else int(max_output_tokens)
+    concise = config.CONCISE_ANSWERS if concise is None else bool(concise)
+    reasoning_effort = config.REASONING_EFFORT if reasoning_effort is None else reasoning_effort
+    messages = _messages(user_message, concise)
+
+    extra = {}
+    if max_output_tokens > 0:
+        extra["max_tokens"] = max_output_tokens
+    if reasoning_effort:
+        extra["reasoning_effort"] = reasoning_effort
 
     if config.MOCK_LLM:
         # No model is called. Tokens are counted locally so the page still shows real sizes.
@@ -77,10 +101,12 @@ def ask(model: str, user_message: str) -> dict:
             "cost_usd": 0.0,
             "cost_available": False,
             "latency_seconds": 0.0,
+            "truncated": False,
+            "cached_tokens": 0,
         }
 
     start = time.perf_counter()
-    response = _call(model, messages)
+    response = _call(model, messages, extra)
     latency = time.perf_counter() - start
 
     usage = response.usage
@@ -105,6 +131,8 @@ def ask(model: str, user_message: str) -> dict:
         "cost_usd": cost,
         "cost_available": cost_available,
         "latency_seconds": round(latency, 3),
+        "truncated": getattr(response.choices[0], "finish_reason", "") == "length",
+        "cached_tokens": _cached_tokens(usage) if usage else 0,
     }
 
 
